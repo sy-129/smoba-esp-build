@@ -1,0 +1,58 @@
+name: build-dylib
+
+# 纯 iPhone 工作流：改代码 → 手机点一下 Run → 下载 build/esp.dylib
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, dev ]
+
+jobs:
+  dylib:
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 环境信息
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: 拉 fishhook
+        run: |
+          mkdir -p src/fishhook
+          curl -sL -o /tmp/fh.zip https://github.com/facebook/fishhook/archive/refs/heads/main.zip
+          unzip -q -o /tmp/fh.zip -d /tmp/fh
+          cp /tmp/fh/fishhook-main/fishhook.c src/fishhook/
+          cp /tmp/fh/fishhook-main/fishhook.h src/fishhook/
+
+      - name: 编 esp.dylib
+        run: |
+          set -e
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=15.0 \
+            -isysroot "$SDK" -dynamiclib -fobjc-arc -O2 \
+            -I src -I src/fishhook \
+            src/esp.mm src/il2cpp_api.mm src/anti_detect.c src/fishhook/fishhook.c \
+            -framework Foundation -framework UIKit -framework QuartzCore \
+            -framework CoreGraphics -framework Security \
+            -o build/esp.dylib
+          lipo -info build/esp.dylib
+          xcrun vtool -show build/esp.dylib | head -8
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp-dylib-arm64
+          path: build/esp.dylib
+          retention-days: 30
+
+      - name: 摘要
+        run: |
+          {
+            echo "### 构建完成"
+            echo '```'
+            lipo -info build/esp.dylib
+            echo '```'
+            echo "下载上方 Artifact \`esp-dylib-arm64\`，里面就是 esp.dylib。"
+          } >> "$GITHUB_STEP_SUMMARY"
