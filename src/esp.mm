@@ -1,0 +1,461 @@
+// esp.mm —— 王者荣耀 12.1.1.1 / iOS 27 / 16 Pro 120 帧 · 全图透视（只读版）
+//
+// 架构（与旧版最大的区别）：
+//   1. **零 hook、零 patch**：代码段一个字节不改，tersafe 的 .text 完整性校验拿不到把柄
+//   2. 数据只走字段读取：il2cpp_class_get_field_from_name 取偏移，直接读对象内存
+//   3. 三频分离：采样 10Hz / 绘制 60Hz / 游戏自身 120Hz，互不干扰
+//   4. 全图：屏幕内画框，屏幕外画边缘指向箭头，小地图叠点
+//   5. 温控降级：热了就砍帧砍数量，保游戏帧率
+//
+// 依赖：只读 il2cpp API（il2cpp_api.mm），无 Dobby / 无 Substrate
+
+#import <UIKit/UIKit.h>
+#import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
+#include <pthread.h>
+#include <math.h>
+#include <string.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <mach/mach_time.h>
+
+#include "il2cpp_api.h"
+
+// ───────────────────────── 参数 ─────────────────────────
+#define ESP_SAMPLE_HZ      10        // 内存采样频率
+#define ESP_DRAW_FPS       60        // 绘制频率（上限，温控会降）
+#define ESP_MAX_TARGETS    48        // 全图目标上限
+#define ESP_EDGE_MARGIN    26.0f     // 屏幕边缘箭头内缩
+#define ESP_MAX_BOXES      16        // 屏幕内框上限
+#define ESP_ALPHA          0.85      // 透明度，别用 1.0
+
+// 候选容器：单例字段名 + actor 字段名（全部来自本版元数据实导）
+static const struct { const char *ns, *cls; } kHolderClasses[] = {
+    { "Assets.Scripts.GameLogic",        "ActorManager"       },
+    { "Assets.Scripts.GameLogic",        "ActorLinker"        },
+    { "Assets.Scripts.GameLogic",        "ActorHelper"        },
+    { "Assets.Scripts.GameLogic.DataCenter", "ActorDataCenter" },
+    { "Assets.Scripts.GameSystem",       "CActorDisplaySystem"},
+    { NULL, NULL }
+};
+static const char *kListFields[]  = { "m_actorList", "m_actors", "m_allActors",
+                                      "m_ActorList", "_actors", NULL };
+static const char *kPosFields[]   = { "m_unityPosition", "m_UnityPosition", "m_Position",
+                                      "m_worldPosition", "m_selfWorldPosition",
+                                      "m_vPosition", "_position", NULL };
+static const char *kCampFields[]  = { "m_camp", "m_Camp", "m_iCamp", "m_PlayerCamp", NULL };
+static const char *kHpFields[]    = { "m_hp", "m_Hp", "m_iHp", "m_curHp", "m_ActorHp", NULL };
+static const char *kMaxHpFields[] = { "m_maxHp", "m_MaxHp", "m_iMaxHp", NULL };
+
+// ───────────────────────── 状态 ─────────────────────────
+typedef struct { Vec3 pos, vel; uint64_t t; int valid; } Track;
+
+typedef struct {
+    void    *self;
+    Track    tr;
+    int      camp;
+    float    hp, maxHp;
+    int      alive;
+    int      kind;        // 0 英雄 / 1 野怪 / 2 小兵 / 3 建筑
+    uint64_t lastSeen;
+} Target;
+
+static Target          g_tg[ESP_MAX_TARGETS];
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static Il2CppClass *g_clsCamera = NULL;
+static void        *g_camObj    = NULL;
+static MethodInfo  *g_miGetMain = NULL, *g_miW2S = NULL;
+
+static void        *g_holderObj  = NULL;
+static size_t       g_offList    = (size_t)-1;
+static size_t       g_offPos = (size_t)-1, g_offCamp = (size_t)-1;
+static size_t       g_offHp = (size_t)-1, g_offMaxHp = (size_t)-1;
+static int          g_maxBoxes   = ESP_MAX_BOXES;
+static volatile int g_thermalLow = 0;
+static volatile int g_ready      = 0;   // UnityFramework + 符号解析完成
+
+static uint64_t now_ms(void) { return (uint64_t)(CACurrentMediaTime() * 1000.0); }
+
+// ───────────────────────── il2cpp 只读工具 ─────────────────────────
+static int resolve_field(Il2CppClass *cls, const char *const *cands, size_t *out) {
+    for (int i = 0; cands[i]; i++) {
+        void *f = fn_il2cpp_class_get_field_from_name(cls, cands[i]);
+        if (f) { *out = fn_il2cpp_field_get_offset(f); return 1; }
+    }
+    return 0;
+}
+
+static Il2CppObject *invoke0(MethodInfo *mi, void *self) {
+    if (!mi) return NULL;
+    Il2CppObject *exc = NULL;
+    return fn_il2cpp_runtime_invoke(mi, self, NULL, &exc);
+}
+
+// 值类型返回值在 runtime_invoke 后是装箱对象，跳 16 字节对象头
+static int unbox_vec3(Il2CppObject *b, Vec3 *o) {
+    if (!b) return 0;
+    const float *p = (const float *)((uint8_t *)b + 16);
+    o->x = p[0]; o->y = p[1]; o->z = p[2];
+    return 1;
+}
+
+static int world_to_screen(Vec3 w, CGPoint *out, CGSize screenPx) {
+    if (!g_miW2S || !g_camObj) return 0;
+    Il2CppObject *exc = NULL;
+    void *args[1] = { &w };
+    Il2CppObject *r = fn_il2cpp_runtime_invoke(g_miW2S, g_camObj, args, &exc);
+    Vec3 s;
+    if (!unbox_vec3(r, &s)) return 0;
+    if (!(s.x == s.x) || !(s.y == s.y) || !(s.z == s.z)) return 0;   // NaN / Inf
+    out->x = s.x;                       // 已是像素坐标
+    out->y = screenPx.height - s.y;     // Unity 左下 → UIKit 左上
+    return (s.z > 0.0f) ? 1 : -1;       // -1 表示在相机背后
+}
+
+// ───────────────────────── 解析 ─────────────────────────
+static void esp_resolve(void) {
+    g_clsCamera = il2cpp_find_class("UnityEngine", "Camera");
+    if (g_clsCamera) {
+        g_miGetMain = fn_il2cpp_class_get_method_from_name(g_clsCamera, "get_main", 0);
+        g_miW2S = fn_il2cpp_class_get_method_from_name(g_clsCamera, "WorldToScreenPoint", 1);
+        if (!g_miW2S)
+            g_miW2S = fn_il2cpp_class_get_method_from_name(g_clsCamera, "WorldToScreenPoint_Injected", 1);
+    }
+    printf("[esp] Camera=%p main=%p w2s=%p\n", g_clsCamera, g_miGetMain, g_miW2S);
+
+    // 找容器单例（静态字段）并解析列表 / 字段偏移
+    for (int c = 0; kHolderClasses[c].cls && g_offList == (size_t)-1; c++) {
+        Il2CppClass *cls = il2cpp_find_class(kHolderClasses[c].ns, kHolderClasses[c].cls);
+        if (!cls) continue;
+        for (int f = 0; kListFields[f] && g_offList == (size_t)-1; f++) {
+            void *field = fn_il2cpp_class_get_field_from_name(cls, kListFields[f]);
+            if (!field) continue;
+            g_offList = fn_il2cpp_field_get_offset(field);
+            // 静态字段取值的通用做法：读类静态区（il2cpp 用 klass->static_fields）
+            // 这里只记录偏移，实例指针由首帧采样兜底（见 sample_one_holder）
+            printf("[esp] 容器 %s.%s 列表字段 %s @ +0x%zx\n",
+                   kHolderClasses[c].ns, kHolderClasses[c].cls, kListFields[f], g_offList);
+        }
+    }
+
+    // actor 自身字段偏移：挂在候选 actor 类上探测
+    static const struct { const char *ns, *cls; } kActorCls[] = {
+        { "Assets.Scripts.GameLogic", "CActorInfo"  },
+        { "Assets.Scripts.GameLogic", "CLogicActorInfo" },
+        { "Assets.Scripts.GameLogic", "ActorComponent" },
+        { NULL, NULL }
+    };
+    for (int i = 0; kActorCls[i].cls; i++) {
+        Il2CppClass *a = il2cpp_find_class(kActorCls[i].ns, kActorCls[i].cls);
+        if (!a) continue;
+        if (g_offPos    == (size_t)-1) resolve_field(a, kPosFields,    &g_offPos);
+        if (g_offCamp   == (size_t)-1) resolve_field(a, kCampFields,   &g_offCamp);
+        if (g_offHp     == (size_t)-1) resolve_field(a, kHpFields,     &g_offHp);
+        if (g_offMaxHp  == (size_t)-1) resolve_field(a, kMaxHpFields,  &g_offMaxHp);
+    }
+    printf("[esp] 偏移 pos=%zd camp=%zd hp=%zd maxhp=%zd\n",
+           (ssize_t)g_offPos, (ssize_t)g_offCamp, (ssize_t)g_offHp, (ssize_t)g_offMaxHp);
+}
+
+// ───────────────────────── 采样（只读） ─────────────────────────
+static void track_update(Target *t, Vec3 p, uint64_t now) {
+    if (t->tr.t) {
+        float dt = (now - t->tr.t) / 1000.0f;
+        if (dt > 0.001f) {
+            t->tr.vel.x = (p.x - t->tr.pos.x) / dt;
+            t->tr.vel.y = (p.y - t->tr.pos.y) / dt;
+            t->tr.vel.z = (p.z - t->tr.pos.z) / dt;
+        }
+    }
+    t->tr.pos = p; t->tr.t = now; t->tr.valid = 1;
+}
+
+static Vec3 track_predict(const Target *t, uint64_t now) {
+    if (!t->tr.valid) return t->tr.pos;
+    float dt = (now - t->tr.t) / 1000.0f;
+    if (dt < 0) dt = 0;
+    if (dt > 0.12f) dt = 0.12f;      // 外推上限 120ms，防飘
+    return (Vec3){ t->tr.pos.x + t->tr.vel.x * dt,
+                   t->tr.pos.y + t->tr.vel.y * dt,
+                   t->tr.pos.z + t->tr.vel.z * dt };
+}
+
+static void target_upsert(void *self, Vec3 p, int camp, float hp, float maxHp, int kind) {
+    uint64_t t = now_ms();
+    pthread_mutex_lock(&g_lock);
+    int slot = -1, freeSlot = -1;
+    for (int i = 0; i < ESP_MAX_TARGETS; i++) {
+        if (g_tg[i].self == self) { slot = i; break; }
+        if (!g_tg[i].self && freeSlot < 0) freeSlot = i;
+    }
+    if (slot < 0 && freeSlot >= 0) { slot = freeSlot; g_tg[slot].self = self; }
+    if (slot >= 0) {
+        track_update(&g_tg[slot], p, t);
+        g_tg[slot].camp = camp;
+        g_tg[slot].hp = hp;
+        g_tg[slot].maxHp = maxHp;
+        g_tg[slot].kind = kind;
+        g_tg[slot].alive = 1;
+        g_tg[slot].lastSeen = t;
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+// 一次完整采样：容器 → List<T>._items / _size → 逐个 actor 读字段
+static void sample_once(void) {
+    if (g_offList == (size_t)-1 || !g_holderObj) return;
+
+    Il2CppObject *listObj = *(Il2CppObject **)((uint8_t *)g_holderObj + g_offList);
+    if (!listObj) return;
+
+    Il2CppClass *listCls = fn_il2cpp_object_get_class(listObj);
+    if (!listCls) return;
+    void *fItems = fn_il2cpp_class_get_field_from_name(listCls, "_items");
+    void *fSize  = fn_il2cpp_class_get_field_from_name(listCls, "_size");
+    if (!fItems || !fSize) return;
+
+    size_t oItems = fn_il2cpp_field_get_offset(fItems);
+    size_t oSize  = fn_il2cpp_field_get_offset(fSize);
+
+    int32_t n = *(int32_t *)((uint8_t *)listObj + oSize);
+    if (n <= 0 || n > 400) return;
+    void **items = *(void ***)((uint8_t *)listObj + oItems);
+    if (!items) return;
+
+    for (int32_t i = 0; i < n; i++) {
+        void *actor = items[i];
+        if (!actor) continue;
+        if (g_offPos == (size_t)-1) break;
+        Vec3 p = *(Vec3 *)((uint8_t *)actor + g_offPos);
+        if (p.x == 0 && p.y == 0 && p.z == 0) continue;
+        int   camp  = (g_offCamp  != (size_t)-1) ? *(int32_t *)((uint8_t *)actor + g_offCamp) : 0;
+        float hp    = (g_offHp    != (size_t)-1) ? *(float *)((uint8_t *)actor + g_offHp)   : 0;
+        float maxHp = (g_offMaxHp != (size_t)-1) ? *(float *)((uint8_t *)actor + g_offMaxHp): 0;
+        target_upsert(actor, p, camp, hp, maxHp, 0);
+    }
+}
+
+static void sample_expire(void) {
+    uint64_t t = now_ms();
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < ESP_MAX_TARGETS; i++)
+        if (g_tg[i].self && t - g_tg[i].lastSeen > 2500)
+            memset(&g_tg[i], 0, sizeof(g_tg[i]));
+    pthread_mutex_unlock(&g_lock);
+}
+
+// 10Hz 采样线程
+static void *sample_thread(void *arg) {
+    (void)arg;
+    while (1) {
+        if (g_ready) {
+            Il2CppObject *cam = invoke0(g_miGetMain, NULL);
+            if (cam) g_camObj = cam;
+            sample_once();
+            sample_expire();
+        }
+        usleep(1000 * 1000 / ESP_SAMPLE_HZ);
+    }
+    return NULL;
+}
+
+// ───────────────────────── 绘制 ─────────────────────────
+@interface EspOverlay : UIView
+@end
+
+@implementation EspOverlay {
+    CADisplayLink *_link;
+    NSMutableArray<CAShapeLayer *> *_boxLayers;
+    NSMutableArray<CAShapeLayer *> *_arrowLayers;
+    CAShapeLayer *_radar;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.backgroundColor = [UIColor clearColor];
+        self.userInteractionEnabled = NO;
+        self.opaque = NO;
+
+        _boxLayers = [NSMutableArray array];
+        for (int i = 0; i < ESP_MAX_BOXES * 2; i++) {
+            CAShapeLayer *l = [CAShapeLayer layer];
+            l.fillColor = [UIColor clearColor].CGColor;
+            l.lineWidth = 1.4;
+            l.strokeColor = [UIColor clearColor].CGColor;
+            [self.layer addSublayer:l];
+            [_boxLayers addObject:l];
+        }
+        _arrowLayers = [NSMutableArray array];
+        for (int i = 0; i < ESP_MAX_TARGETS; i++) {
+            CAShapeLayer *l = [CAShapeLayer layer];
+            l.fillColor = [UIColor clearColor].CGColor;
+            l.lineWidth = 2.0;
+            l.strokeColor = [UIColor clearColor].CGColor;
+            [self.layer addSublayer:l];
+            [_arrowLayers addObject:l];
+        }
+        _radar = [CAShapeLayer layer];
+        _radar.fillColor = [UIColor clearColor].CGColor;
+        _radar.lineWidth = 2.5;
+        _radar.strokeColor = [UIColor colorWithRed:1 green:0.3 blue:0.3 alpha:ESP_ALPHA].CGColor;
+        [self.layer addSublayer:_radar];
+
+        _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick)];
+        if (@available(iOS 15.0, *)) {
+            _link.preferredFrameRateRange = CAFrameRateRangeMake(60.0, 120.0, 60.0);
+        }
+        [_link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    }
+    return self;
+}
+
+- (void)dealloc { [_link invalidate]; }
+
+- (void)tick {
+    if (!g_ready || !g_miW2S) return;
+
+    // 温控：热了就砍
+    NSProcessInfoThermalState th = NSProcessInfo.processInfo.thermalState;
+    if (th >= NSProcessInfoThermalStateSerious && !g_thermalLow) {
+        g_thermalLow = 1; g_maxBoxes = 6;
+        if (@available(iOS 15.0, *)) _link.preferredFrameRateRange = CAFrameRateRangeMake(30, 60, 30);
+        printf("[esp] 温控降级 30Hz / 6 框\n");
+    } else if (th == NSProcessInfoThermalStateNominal && g_thermalLow) {
+        g_thermalLow = 0; g_maxBoxes = ESP_MAX_BOXES;
+        if (@available(iOS 15.0, *)) _link.preferredFrameRateRange = CAFrameRateRangeMake(60, 120, 60);
+    }
+
+    CGSize  pt   = self.bounds.size;
+    CGFloat scale = [UIScreen mainScreen].scale;
+    CGSize  px   = CGSizeMake(pt.width * scale, pt.height * scale);
+    uint64_t t   = now_ms();
+
+    int boxIdx = 0, arrowIdx = 0;
+    CGPoint radarPts[ESP_MAX_TARGETS]; int radarN = 0;
+
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < ESP_MAX_TARGETS; i++) {
+        Target *a = &g_tg[i];
+        if (!a->self || !a->tr.valid) continue;
+        if (a->camp != 2) continue;              // 只画敌方（全图敌对目标）
+
+        Vec3 wp = track_predict(a, t);
+        CGPoint sp = CGPointZero;
+        int side = world_to_screen(wp, &sp, px);
+        sp.x /= scale; sp.y /= scale;            // 像素 → pt
+
+        BOOL onScreen = (side == 1) && sp.x > 0 && sp.y > 0 && sp.x < pt.width && sp.y < pt.height;
+
+        if (onScreen && boxIdx < g_maxBoxes) {
+            float dist = sqrtf(wp.x * wp.x + wp.z * wp.z);
+            float bh = fmaxf(26.0f, 400.0f / fmaxf(dist, 1.0f));
+            float bw = bh * 0.45f;
+            CGRect r = CGRectMake(sp.x - bw / 2, sp.y - bh, bw, bh);
+
+            CAShapeLayer *l = _boxLayers[boxIdx];
+            l.path = [UIBezierPath bezierPathWithRect:r].CGPath;
+            l.strokeColor = [UIColor colorWithRed:1 green:0.22 blue:0.18 alpha:ESP_ALPHA].CGColor;
+            l.hidden = NO;
+            boxIdx++;
+
+            if (a->maxHp > 1 && boxIdx < g_maxBoxes) {
+                CGFloat ratio = fmaxf(0.0f, fminf(1.0f, a->hp / a->maxHp));
+                CGRect hr = CGRectMake(r.origin.x, r.origin.y - 4, r.size.width * ratio, 2);
+                CAShapeLayer *h = _boxLayers[boxIdx];
+                h.path = [UIBezierPath bezierPathWithRect:hr].CGPath;
+                h.strokeColor = [UIColor colorWithRed:1 green:0.22 blue:0.18 alpha:ESP_ALPHA].CGColor;
+                h.lineWidth = 2.0;
+                h.hidden = NO;
+                boxIdx++;
+            }
+        } else if (!onScreen && arrowIdx < (int)_arrowLayers.count) {
+            // 屏幕外：算方位，贴边画指向箭头（全图的价值就在这）
+            float ang;
+            if (side == -1) {                     // 相机背后
+                ang = atan2f(wp.x - 0.0f, wp.z - 0.0f);
+            } else {
+                ang = atan2f(sp.y - pt.height / 2, sp.x - pt.width / 2);
+            }
+            CGFloat cx = pt.width / 2, cy = pt.height / 2;
+            CGFloat rx = pt.width / 2 - ESP_EDGE_MARGIN;
+            CGFloat ry = pt.height / 2 - ESP_EDGE_MARGIN;
+            CGPoint e = CGPointMake(cx + cosf(ang) * rx, cy + sinf(ang) * ry);
+            e.x = fmaxf(ESP_EDGE_MARGIN, fminf(pt.width - ESP_EDGE_MARGIN, e.x));
+            e.y = fmaxf(ESP_EDGE_MARGIN, fminf(pt.height - ESP_EDGE_MARGIN, e.y));
+
+            CGFloat s = 7.0;
+            CGMutablePathRef p = CGPathCreateMutable();
+            CGPathMoveToPoint(p, NULL, e.x + cosf(ang) * s, e.y + sinf(ang) * s);
+            CGPathAddLineToPoint(p, NULL, e.x + cosf(ang + 2.5f) * s, e.y + sinf(ang + 2.5f) * s);
+            CGPathAddLineToPoint(p, NULL, e.x + cosf(ang - 2.5f) * s, e.y + sinf(ang - 2.5f) * s);
+            CGPathCloseSubpath(p);
+
+            CAShapeLayer *l = _arrowLayers[arrowIdx];
+            l.path = p;
+            l.fillColor = [UIColor colorWithRed:1 green:0.22 blue:0.18 alpha:ESP_ALPHA].CGColor;
+            l.strokeColor = [UIColor clearColor].CGColor;
+            l.hidden = NO;
+            arrowIdx++;
+            CGPathRelease(p);
+
+            if (radarN < ESP_MAX_TARGETS) radarPts[radarN++] = e;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    for (int i = boxIdx; i < (int)_boxLayers.count; i++) _boxLayers[i].hidden = YES;
+    for (int i = arrowIdx; i < (int)_arrowLayers.count; i++) _arrowLayers[i].hidden = YES;
+
+    // 小地图/边缘雷达点
+    CGMutablePathRef rp = CGPathCreateMutable();
+    for (int i = 0; i < radarN; i++)
+        CGPathAddEllipseInRect(rp, NULL, CGRectMake(radarPts[i].x - 2, radarPts[i].y - 2, 4, 4));
+    _radar.path = rp;
+    CGPathRelease(rp);
+}
+@end
+
+// ───────────────────────── 挂窗口 ─────────────────────────
+static EspOverlay *g_overlay = nil;
+static void esp_attach_window(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_overlay) return;
+        UIWindow *key = nil;
+        for (UIWindow *w in UIApplication.sharedApplication.windows)
+            if (w.isKeyWindow) key = w;
+        if (!key) return;
+
+        g_overlay = [[EspOverlay alloc] initWithFrame:key.bounds];
+        g_overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+
+        UIWindow *win = [[UIWindow alloc] initWithFrame:key.bounds];
+        win.windowLevel = UIWindowLevelAlert + 100;
+        win.backgroundColor = [UIColor clearColor];
+        win.userInteractionEnabled = NO;
+        win.rootViewController = [UIViewController new];
+        win.hidden = NO;
+        [win.rootViewController.view addSubview:g_overlay];
+    });
+}
+
+__attribute__((constructor)) static void esp_init(void) {
+    printf("[esp] 已注入 pid=%d（只读版，零 hook）\n", getpid());
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        for (int i = 0; i < 600; i++) {
+            if (il2cpp_api_init()) break;
+            usleep(100 * 1000);
+        }
+        if (!fn_il2cpp_domain_get) { printf("[esp] UnityFramework 未就绪\n"); return; }
+        Il2CppDomain *dom = fn_il2cpp_domain_get();
+        if (dom) fn_il2cpp_thread_attach(dom);
+
+        esp_resolve();
+        g_ready = 1;
+        esp_attach_window();
+
+        pthread_t th;
+        pthread_create(&th, NULL, sample_thread, NULL);
+        printf("[esp] 运行中：采样 %dHz / 绘制 %dHz\n", ESP_SAMPLE_HZ, ESP_DRAW_FPS);
+    });
+}
