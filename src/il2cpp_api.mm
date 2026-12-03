@@ -1,0 +1,78 @@
+// il2cpp_api.mm —— dlsym 绑定实现
+#include "il2cpp_api.h"
+#include <dlfcn.h>
+#include <string.h>
+#include <stdio.h>
+
+Il2CppDomain*   (*fn_il2cpp_domain_get)(void) = NULL;
+Il2CppAssembly* (*fn_il2cpp_domain_get_assemblies)(const Il2CppDomain*, size_t*) = NULL;
+Il2CppImage*    (*fn_il2cpp_assembly_get_image)(const Il2CppAssembly*) = NULL;
+const char*     (*fn_il2cpp_image_get_name)(const Il2CppImage*) = NULL;
+Il2CppClass*    (*fn_il2cpp_class_from_name)(const Il2CppImage*, const char*, const char*) = NULL;
+MethodInfo*     (*fn_il2cpp_class_get_method_from_name)(Il2CppClass*, const char*, int) = NULL;
+const char*     (*fn_il2cpp_method_get_name)(const MethodInfo*) = NULL;
+int             (*fn_il2cpp_method_get_param_count)(const MethodInfo*) = NULL;
+Il2CppObject*   (*fn_il2cpp_runtime_invoke)(const MethodInfo*, void*, void**, Il2CppObject**) = NULL;
+Il2CppObject*   (*fn_il2cpp_object_new)(Il2CppClass*) = NULL;
+Il2CppString*   (*fn_il2cpp_string_new)(const char*) = NULL;
+Il2CppClass*    (*fn_il2cpp_object_get_class)(Il2CppObject*) = NULL;
+void*           (*fn_il2cpp_thread_attach)(Il2CppDomain*) = NULL;
+void*           (*fn_il2cpp_thread_detach)(void*) = NULL;
+size_t          (*fn_il2cpp_field_get_offset)(void*) = NULL;
+void*           (*fn_il2cpp_class_get_field_from_name)(Il2CppClass*, const char*) = NULL;
+Il2CppClass*    (*fn_il2cpp_class_get_parent)(Il2CppClass*) = NULL;
+const char*     (*fn_il2cpp_class_get_name)(Il2CppClass*) = NULL;
+
+#define BIND(sym) do { \
+    *(void**)&fn_##sym = dlsym(RTLD_DEFAULT, #sym); \
+    if (!fn_##sym) { missing++; miss = #sym; } \
+} while (0)
+
+int il2cpp_api_init(void) {
+    int missing = 0; const char* miss = NULL;
+
+    BIND(il2cpp_domain_get);
+    BIND(il2cpp_domain_get_assemblies);
+    BIND(il2cpp_assembly_get_image);
+    BIND(il2cpp_image_get_name);
+    BIND(il2cpp_class_from_name);
+    BIND(il2cpp_class_get_method_from_name);
+    BIND(il2cpp_method_get_name);
+    BIND(il2cpp_method_get_param_count);
+    BIND(il2cpp_runtime_invoke);
+    BIND(il2cpp_object_new);
+    BIND(il2cpp_string_new);
+    BIND(il2cpp_object_get_class);
+    BIND(il2cpp_thread_attach);
+    BIND(il2cpp_field_get_offset);
+    BIND(il2cpp_class_get_field_from_name);
+    BIND(il2cpp_class_get_parent);
+    BIND(il2cpp_class_get_name);
+    // thread_detach 可缺，Unity 有的版本没导
+    *(void**)&fn_il2cpp_thread_detach = dlsym(RTLD_DEFAULT, "il2cpp_thread_detach");
+
+    if (missing) { printf("[esp] il2cpp 缺符号: %s\n", miss); return 0; }
+    return 1;
+}
+
+Il2CppClass* il2cpp_find_class(const char* ns, const char* name) {
+    if (!fn_il2cpp_domain_get_assemblies || !fn_il2cpp_assembly_get_image) return NULL;
+    Il2CppDomain* dom = fn_il2cpp_domain_get();
+    if (!dom) return NULL;
+    size_t n = 0;
+    Il2CppAssembly** asms = fn_il2cpp_domain_get_assemblies(dom, &n);
+    if (!asms) return NULL;
+    for (size_t i = 0; i < n; i++) {
+        Il2CppImage* img = fn_il2cpp_assembly_get_image(asms[i]);
+        if (!img) continue;
+        Il2CppClass* k = fn_il2cpp_class_from_name(img, ns, name);
+        if (k) return k;
+    }
+    return NULL;
+}
+
+void* il2cpp_method_pointer(MethodInfo* mi) {
+    if (!mi) return NULL;
+    // Il2CppMethodInfo 首字段即 Il2CppMethodPointer
+    return *(void**)mi;
+}
