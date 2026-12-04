@@ -35,7 +35,7 @@ extern void anti_detect_install(void);
 #define ESP_MAX_POINTS    420        // 世界坐标点上限
 #define ESP_MAX_BOXES     64
 #define ESP_MAX_ARROWS    48
-#define ESP_BUILD         "v18-nodlsym"
+#define ESP_BUILD         "v19-safe"
 #define ESP_NO_UI         1          // 1 = 不建球/面板，屏幕上零界面、零遮挡、零吞触摸
 
 // ───────────── 状态 ─────────────
@@ -1172,7 +1172,8 @@ __attribute__((unused)) static void esp_boot_poll(void) {
 // 满足就解析，解析成功即停。
 static void esp_auto_poll(void) {
     if (g_ready) return;
-    if (unity_view_ready()) esp_try_parse();
+    // UnityFramework 还没被 dlopen 出来，就一动不动 —— 启动器/导出资源阶段完全静默
+    if (unity_image_loaded() && unity_view_ready()) esp_try_parse();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ esp_auto_poll(); });
 }

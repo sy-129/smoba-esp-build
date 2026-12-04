@@ -34,12 +34,14 @@ static uint64_t read_uleb(const uint8_t **p, const uint8_t *end) {
 
 static void *trie_walk(uint32_t nodeOff, char *acc, size_t accLen,
                        const char *target, size_t targetLen) {
+    if (nodeOff > g_trieLen) return NULL;
     const uint8_t *p = g_trie + nodeOff;
     const uint8_t *end = g_trie + g_trieLen;
     if (p >= end) return NULL;
 
     uint64_t termSize = read_uleb(&p, end);
-    if (p + termSize > end) return NULL;
+    // 用可用长度比较，绝不让指针运算溢出
+    if (termSize > (uint64_t)(end - p)) return NULL;
     const uint8_t *termEnd = p + termSize;
 
     if (termSize > 0) {
@@ -79,7 +81,14 @@ void *esp_find_export(const char *imageSubstr, const char *symbol) {
     for (uint32_t i = 0; i < count; i++) {
         const char *nm = _dyld_get_image_name(i);
         if (!nm) continue;
-        if (imageSubstr && !strstr(nm, imageSubstr)) continue;
+        if (imageSubstr) {
+            if (!strstr(nm, imageSubstr)) continue;
+        } else {
+            // 只扫「装进 App 包里」的镜像。
+            // 系统库全在 dyld shared cache 里，那些镜像的 __LINKEDIT 是 cache 内偏移，
+            // 用 vmaddr - fileoff 换算会指到未映射内存 —— 直接 SIGSEGV。
+            if (!strstr(nm, "/Bundle/Application/")) continue;
+        }
 
         const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
         if (!mh || mh->magic != MH_MAGIC_64) continue;
