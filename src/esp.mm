@@ -35,7 +35,7 @@ extern void anti_detect_install(void);
 #define ESP_MAX_POINTS    420        // 世界坐标点上限
 #define ESP_MAX_BOXES     64
 #define ESP_MAX_ARROWS    48
-#define ESP_BUILD         "v15-status"
+#define ESP_BUILD         "v16-auto"
 
 // ───────────── 状态 ─────────────
 typedef struct { Vec3 pos, vel; uint64_t t; int valid, used; } Track;
@@ -51,6 +51,9 @@ static MethodInfo  *g_miFind = NULL;         // Object::FindObjectsOfType
 static Il2CppClass *g_tfClass = NULL;        // UnityEngine.Transform
 
 static size_t g_offW2C = (size_t)-1, g_offProj = (size_t)-1;   // 相机矩阵字段
+static size_t g_offCachedPtr = (size_t)-1;                     // UnityEngine.Object.m_CachedPtr
+static int    g_camFromFind = 0;                               // 相机来自枚举
+static int    g_autoEnabled = 0;                               // 已自动开过一次
 
 static volatile int g_ready = 0;
 static volatile int g_espEnabled = 0;        // 手动开关，默认关
@@ -62,9 +65,18 @@ static volatile int g_thermalLow = 0;
 
 static void esp_try_parse(void);   // 前置声明：菜单开关里会调
 static uint64_t g_loadTime = 0;   // dylib 加载时刻
+static Il2CppObject *invoke0(MethodInfo *mi, void *self);   // 前置声明
 static void esp_relayout(void);    // 前置声明：菜单装配后会调
 static int  unity_view_ready(void); // 前置声明：解析前的硬判据
 static int  g_ballManual = 0;      // 用户拖过球就不再自动摆位
+// Unity 的 Destroy 只把 m_CachedPtr 置 0，C# 对象指针还在。
+// 不检查就调用 = 访问已释放的 native 对象 = 崩溃（第二次开开关闪退就是这个）
+static int obj_alive(void *o) {
+    if (!o) return 0;
+    if (g_offCachedPtr == (size_t)-1) return 1;
+    return *(void **)((uint8_t *)o + g_offCachedPtr) != NULL;
+}
+
 static uint64_t now_ms(void) { return (uint64_t)(CACurrentMediaTime() * 1000.0); }
 
 // ───────────── 矩阵 ─────────────
@@ -91,8 +103,40 @@ static int project_vp(const Mat4 *VP, Vec3 w, CGPoint *out, CGSize px) {
     return 1;
 }
 
+// 相机获取：Camera.main 拿不到（对局里常见）就枚举全部 Camera
+static int camera_acquire(void) {
+    if (g_camObj && obj_alive(g_camObj)) return 1;
+    g_camObj = NULL;
+
+    if (g_miGetMain) {
+        Il2CppObject *c = invoke0(g_miGetMain, NULL);
+        if (c && obj_alive(c)) { g_camObj = c; g_camFromFind = 0; return 1; }
+    }
+    if (g_miFind && g_clsCamera && fn_il2cpp_class_get_type && fn_il2cpp_array_length) {
+        Il2CppReflectionType *t = fn_il2cpp_class_get_type(g_clsCamera);
+        if (t) {
+            void *args[1] = { t };
+            Il2CppObject *arr = fn_il2cpp_runtime_invoke(g_miFind, NULL, args, NULL);
+            int32_t n = arr ? fn_il2cpp_array_length((Il2CppArray *)arr) : 0;
+            if (n > 0 && n < 200) {
+                void **items = (void **)((uint8_t *)arr + 32);
+                for (int32_t i = 0; i < n && i < 32; i++) {
+                    if (items[i] && obj_alive(items[i])) {
+                        g_camObj = items[i];
+                        g_camFromFind = 1;
+                        printf("[esp] 相机改由枚举取得（第 %d 个）\n", i);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 static int camera_vp(Mat4 *VP, Vec3 *camPos) {
-    if (!g_camObj || g_offW2C == (size_t)-1 || g_offProj == (size_t)-1) return 0;
+    if (!g_camObj || !obj_alive(g_camObj)) return 0;
+    if (g_offW2C == (size_t)-1 || g_offProj == (size_t)-1) return 0;
     Mat4 V, P;
     memcpy(V.m, (uint8_t *)g_camObj + g_offW2C,  64);
     memcpy(P.m, (uint8_t *)g_camObj + g_offProj, 64);
@@ -137,7 +181,7 @@ static int invoke_vec3(MethodInfo *mi, void *self, Vec3 *out) {
 
 // WorldToScreenPoint 调用（无 hook 时的回退）
 static int w2s_invoke(Vec3 w, CGPoint *out, CGSize px) {
-    if (!g_miW2S || !g_camObj) return 0;
+    if (!g_miW2S || !g_camObj || !obj_alive(g_camObj)) return 0;
     Il2CppObject *exc = NULL;
     void *args[1] = { &w };
     Il2CppObject *r = fn_il2cpp_runtime_invoke(g_miW2S, g_camObj, args, &exc);
@@ -232,6 +276,8 @@ static void esp_resolve(void) {
         g_miGetPosition = fn_il2cpp_class_get_method_from_name(g_clsTransform, "get_position", 0);
     }
     if (objCls) {
+        void *fc = fn_il2cpp_class_get_field_from_name(objCls, "m_CachedPtr");
+        if (fc) g_offCachedPtr = fn_il2cpp_field_get_offset(fc);
         g_miFind = fn_il2cpp_class_get_method_from_name(objCls, "FindObjectsOfType", 1);
         if (!g_miFind)
             g_miFind = fn_il2cpp_class_get_method_from_name(objCls, "FindObjectsOfType", 2);
@@ -334,8 +380,7 @@ static void *sample_thread(void *arg) {
     int tick = 0;
     while (1) {
         if (g_ready) {
-            Il2CppObject *cam = invoke0(g_miGetMain, NULL);
-            if (cam) g_camObj = cam;
+            camera_acquire();
 
             pthread_mutex_lock(&g_lock);
             track_expire();
@@ -511,6 +556,7 @@ static UIView *g_menuHost = nil;
 static UIView *g_menuLayer = nil;
 static UIView *g_ball = nil, *g_panel = nil;
 static UILabel *g_statusLbl = nil;
+static UISwitch *g_mainSwitch = nil;
 
 @interface EspHitView : UIView
 @property (nonatomic, weak) UIView *passA;
@@ -617,6 +663,7 @@ static void esp_install_menu(UIView *host) {
     [panel addSubview:l1];
     UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectMake(160, 44, 51, 31)];
     sw.on = g_espEnabled;
+    g_mainSwitch = sw;
     [sw addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) {
         g_espEnabled = sw.isOn ? 1 : 0;
         printf("[esp] 透视开关 -> %d\n", g_espEnabled);
@@ -764,8 +811,9 @@ static void esp_update_status(void) {
     if (!g_espEnabled)        t = @"状态：关闭";
     else if (!g_ready)        t = unity_view_ready() ? @"状态：解析中…" : @"状态：Unity 未就绪";
     else if (!g_camObj)       t = [NSString stringWithFormat:@"已解析 · 相机空 · 点%d", pts];
-    else                      t = [NSString stringWithFormat:@"已解析 · 点%d · VP%@", pts,
-                                   (g_offW2C != (size_t)-1) ? @"OK" : @"缺"];
+    else                      t = [NSString stringWithFormat:@"点%d · VP%@ · 相机%@", pts,
+                                   (g_offW2C != (size_t)-1) ? @"OK" : @"缺",
+                                   g_camFromFind ? @"枚举" : @"主"];
     g_statusLbl.text = t;
 }
 
@@ -886,6 +934,16 @@ static void esp_try_parse(void) {
     anti_detect_install();
     fn_il2cpp_thread_attach(dom);
     g_ready = 1;
+
+    // 自动开启：进到能解析的时候说明已经在游戏里了，直接开，用户不用点
+    if (!g_autoEnabled) {
+        g_autoEnabled = 1;
+        g_espEnabled = 1;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (g_mainSwitch) { g_mainSwitch.on = YES; }
+            printf("[esp] 已自动开启透视\n");
+        });
+    }
     pthread_t th;
     pthread_create(&th, NULL, sample_thread, NULL);
     printf("[esp] 解析成功，开始采样\n");
