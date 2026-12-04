@@ -567,6 +567,32 @@ static void *sample_thread(void *arg) {
 }
 @end
 
+static UIWindowScene *esp_active_scene(void) {
+    id app = UIApplication.sharedApplication;
+    for (UIScene *sc in app.connectedScenes) {
+        if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+        return (UIWindowScene *)sc;
+    }
+    return nil;
+}
+
+// iOS 13+ 优先用 windowScene 创建；拿不到再退回老的 initWithFrame
+static UIWindow *esp_make_window(Class cls, CGFloat level) {
+    UIWindowScene *scene = esp_active_scene();
+    UIWindow *w = nil;
+    if (scene) {
+        w = [[cls alloc] initWithWindowScene:scene];
+        w.frame = scene.coordinateSpace.bounds;
+    } else {
+        w = [[cls alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    }
+    w.windowLevel = level;
+    w.backgroundColor = [UIColor clearColor];
+    w.rootViewController = [UIViewController new];
+    w.hidden = NO;
+    return w;
+}
+
 @interface EspMenuWindow : UIWindow
 @property (nonatomic, weak) UIView *ball;
 @property (nonatomic, weak) UIView *panel;
@@ -600,11 +626,7 @@ static UILabel *mkLabel(NSString *text, CGFloat size, UIColor *c) {
 static void esp_install_menu(void) {
     if (g_menuWin) return;
 
-    EspMenuWindow *win = [[EspMenuWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-    win.windowLevel = UIWindowLevelAlert + 200;
-    win.backgroundColor = [UIColor clearColor];
-    win.rootViewController = [UIViewController new];
-    win.hidden = NO;
+    EspMenuWindow *win = (EspMenuWindow *)esp_make_window([EspMenuWindow class], UIWindowLevelAlert + 200);
 
     // 小球
     UIView *ball = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 44, 44)];
@@ -714,6 +736,12 @@ static void esp_install_menu(void) {
     ball.alpha = 0.9;
     g_menuWin = win;
     printf("[esp] 浮空菜单已挂载（点小球开面板）\n");
+
+    // 首次展示 2 秒，确认它真的画出来了
+    panel.hidden = NO;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ panel.hidden = YES; });
+
 }
 
 // ───────────────────────── 挂窗口 ─────────────────────────
@@ -729,12 +757,9 @@ static void esp_attach_window(void) {
         g_overlay = [[EspOverlay alloc] initWithFrame:key.bounds];
         g_overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 
-        UIWindow *win = [[UIWindow alloc] initWithFrame:key.bounds];
-        win.windowLevel = UIWindowLevelAlert + 100;
-        win.backgroundColor = [UIColor clearColor];
+        UIWindow *win = esp_make_window([UIWindow class], UIWindowLevelAlert + 100);
         win.userInteractionEnabled = NO;
-        win.rootViewController = [UIViewController new];
-        win.hidden = NO;
+        win.frame = key.bounds;
         [win.rootViewController.view addSubview:g_overlay];
         esp_install_menu();
     });
@@ -745,7 +770,7 @@ static void esp_attach_window(void) {
 // 原因：smoba 在主线程 dlopen UnityFramework，若另一线程同时 dlsym，
 // dyld 的 ExportsTrie 还是半初始化状态 → 双线程同崩（实测 far=0x137）。
 
-#define ESP_BUILD "v5-menu"
+#define ESP_BUILD "v6-menu"
 
 static int g_boot_stage = 0;   // 0 未开始 / 1 等待 Unity / 2 已解析
 
@@ -819,6 +844,16 @@ __attribute__((constructor)) static void esp_init(void) {
     setenv("ESP_ACTIVE", "1", 1);
 
     printf("[esp] 已注入 pid=%d build=%s（只读版，零 hook）\n", getpid(), ESP_BUILD);
+
+    // 菜单不依赖 il2cpp：注入后 1.5 秒就挂上，失败每 500ms 重试
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        static int tries = 0;
+        esp_install_menu();
+        if (!g_menuWin && ++tries < 20)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)),
+                           dispatch_get_main_queue(), ^{ esp_install_menu(); });
+    });
     // 从主线程起步：dlopen 也在主线程，天然串行，避开 dyld 竞争
     dispatch_async(dispatch_get_main_queue(), ^{ esp_boot_poll(); });
 }
