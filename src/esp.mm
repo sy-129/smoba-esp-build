@@ -77,6 +77,9 @@ static size_t       g_offHp = (size_t)-1, g_offMaxHp = (size_t)-1;
 static int          g_maxBoxes   = ESP_MAX_BOXES;
 static volatile int g_thermalLow = 0;
 static volatile int g_ready      = 0;   // UnityFramework + 符号解析完成
+static volatile int g_espEnabled = 0;   // 透视总开关（手动开）
+static volatile int g_drawAll    = 1;   // 1 全画 / 0 只画敌方
+static volatile float g_alpha    = 0.85f;
 
 static uint64_t now_ms(void) { return (uint64_t)(CACurrentMediaTime() * 1000.0); }
 
@@ -419,6 +422,13 @@ static void *sample_thread(void *arg) {
 
 - (void)tick {
     if (!g_ready || !g_miW2S) return;
+    if (!g_espEnabled) {
+        for (CAShapeLayer *l in _boxLayers) l.hidden = YES;
+        for (CAShapeLayer *l in _arrowLayers) l.hidden = YES;
+        _radar.hidden = YES;
+        return;
+    }
+    _radar.hidden = NO;
 
     // 温控：热了就砍
     NSProcessInfoThermalState th = NSProcessInfo.processInfo.thermalState;
@@ -443,7 +453,7 @@ static void *sample_thread(void *arg) {
     for (int i = 0; i < ESP_MAX_TARGETS; i++) {
         Target *a = &g_tg[i];
         if (!a->self || !a->tr.valid) continue;
-        if (a->camp != 2 && a->camp != 0) continue;   // 敌方红；阵营未知也画（青）
+        if (!g_drawAll && a->camp == 0) continue;        // 面板勾了"只画敌方"就跳过未知阵营
 
         Vec3 wp = track_predict(a, t);
         CGPoint sp = CGPointZero;
@@ -472,7 +482,7 @@ static void *sample_thread(void *arg) {
                 CGRect hr = CGRectMake(r.origin.x, r.origin.y - 4, r.size.width * ratio, 2);
                 CAShapeLayer *h = _boxLayers[boxIdx];
                 h.path = [UIBezierPath bezierPathWithRect:hr].CGPath;
-                h.strokeColor = [UIColor colorWithRed:1 green:0.22 blue:0.18 alpha:ESP_ALPHA].CGColor;
+                h.strokeColor = [UIColor colorWithRed:1 green:0.22 blue:0.18 alpha:g_alpha].CGColor;
                 h.lineWidth = 2.0;
                 h.hidden = NO;
                 boxIdx++;
@@ -524,6 +534,188 @@ static void *sample_thread(void *arg) {
 }
 @end
 
+// ───────────────────────── 浮空菜单 ─────────────────────────
+// 设计：小球常驻（40pt），点开展面板；窗口只在球/面板范围内接收触摸，
+// 其余位置 hitTest 返回 nil → 事件透传给游戏，操作完全不受影响。
+@class EspMenuWindow;
+@interface EspMenuTarget : NSObject
+@property (nonatomic, weak) EspMenuWindow *win;
+@end
+
+@implementation EspMenuTarget
+- (void)onTap:(UITapGestureRecognizer *)g {
+    EspMenuWindow *w = self.win;
+    if (!w || !w.panel) return;
+    w.panel.hidden = !w.panel.hidden;
+    if (!w.panel.hidden) {
+        CGFloat h = UIScreen.mainScreen.bounds.size.height;
+        w.panel.center = CGPointMake(UIScreen.mainScreen.bounds.size.width / 2,
+                                     MIN(MAX(w.ball.center.y, 110), h - 110));
+    }
+}
+- (void)onPan:(UIPanGestureRecognizer *)g {
+    EspMenuWindow *w = self.win;
+    if (!w || !w.ball) return;
+    UIView *ball = w.ball;
+    CGPoint d = [g translationInView:ball.superview];
+    ball.center = CGPointMake(ball.center.x + d.x, ball.center.y + d.y);
+    [g setTranslation:CGPointZero inView:ball.superview];
+    if (!w.panel.hidden) {
+        CGFloat h = UIScreen.mainScreen.bounds.size.height;
+        w.panel.center = CGPointMake(UIScreen.mainScreen.bounds.size.width / 2,
+                                     MIN(MAX(ball.center.y, 110), h - 110));
+    }
+}
+@end
+
+@interface EspMenuWindow : UIWindow
+@property (nonatomic, weak) UIView *ball;
+@property (nonatomic, weak) UIView *panel;
+@end
+
+@implementation EspMenuWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.ball && !self.ball.hidden) {
+        CGPoint p = [self.ball convertPoint:point fromView:self];
+        if (CGRectContainsPoint(self.ball.bounds, p)) return [super hitTest:point withEvent:event];
+    }
+    if (self.panel && !self.panel.hidden) {
+        CGPoint p = [self.panel convertPoint:point fromView:self];
+        if (CGRectContainsPoint(self.panel.bounds, p)) return [super hitTest:point withEvent:event];
+    }
+    return nil;   // 透传
+}
+@end
+
+static EspMenuWindow *g_menuWin = nil;
+static EspMenuTarget *g_menuTarget = nil;
+
+static UILabel *mkLabel(NSString *text, CGFloat size, UIColor *c) {
+    UILabel *l = [UILabel new];
+    l.text = text;
+    l.font = [UIFont boldSystemFontOfSize:size];
+    l.textColor = c;
+    return l;
+}
+
+static void esp_install_menu(void) {
+    if (g_menuWin) return;
+
+    EspMenuWindow *win = [[EspMenuWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    win.windowLevel = UIWindowLevelAlert + 200;
+    win.backgroundColor = [UIColor clearColor];
+    win.rootViewController = [UIViewController new];
+    win.hidden = NO;
+
+    // 小球
+    UIView *ball = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 44, 44)];
+    ball.center = CGPointMake(UIScreen.mainScreen.bounds.size.width - 34,
+                              UIScreen.mainScreen.bounds.size.height * 0.4);
+    ball.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.55];
+    ball.layer.cornerRadius = 22;
+    ball.layer.borderWidth = 1.5;
+    ball.layer.borderColor = [UIColor colorWithRed:0.2 green:0.9 blue:1 alpha:0.9].CGColor;
+    UILabel *bt = mkLabel(@"透", 15, [UIColor colorWithRed:0.2 green:0.9 blue:1 alpha:1]);
+    bt.frame = ball.bounds; bt.textAlignment = NSTextAlignmentCenter;
+    [ball addSubview:bt];
+    [win.rootViewController.view addSubview:ball];
+
+    // 面板
+    UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 232, 196)];
+    panel.center = CGPointMake(UIScreen.mainScreen.bounds.size.width / 2,
+                               UIScreen.mainScreen.bounds.size.height / 2);
+    panel.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.92];
+    panel.layer.cornerRadius = 14;
+    panel.layer.borderWidth = 1;
+    panel.layer.borderColor = [UIColor colorWithWhite:0.3 alpha:0.8].CGColor;
+    panel.hidden = YES;
+    [win.rootViewController.view addSubview:panel];
+
+    UILabel *title = mkLabel(@"透视面板 v5", 14, [UIColor whiteColor]);
+    title.frame = CGRectMake(14, 10, 200, 20);
+    [panel addSubview:title];
+
+    // 总开关
+    UILabel *l1 = mkLabel(@"启用透视", 13, [UIColor colorWithWhite:0.85 alpha:1]);
+    l1.frame = CGRectMake(14, 40, 110, 24);
+    [panel addSubview:l1];
+    UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectMake(150, 38, 51, 31)];
+    sw.on = g_espEnabled;
+    [sw addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) {
+        g_espEnabled = sw.isOn ? 1 : 0;
+        printf("[esp] 手动开关 -> %d\n", g_espEnabled);
+    }] forControlEvents:UIControlEventValueChanged];
+    [panel addSubview:sw];
+
+    // 只画敌方
+    UILabel *l2 = mkLabel(@"只画敌方", 13, [UIColor colorWithWhite:0.85 alpha:1]);
+    l2.frame = CGRectMake(14, 78, 110, 24);
+    [panel addSubview:l2];
+    UISwitch *sw2 = [[UISwitch alloc] initWithFrame:CGRectMake(150, 76, 51, 31)];
+    sw2.on = !g_drawAll;
+    [sw2 addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) {
+        g_drawAll = sw2.isOn ? 0 : 1;
+        printf("[esp] 只画敌方 -> %d\n", sw2.isOn ? 1 : 0);
+    }] forControlEvents:UIControlEventValueChanged];
+    [panel addSubview:sw2];
+
+    // 透明度
+    UILabel *l3 = mkLabel(@"透明度", 13, [UIColor colorWithWhite:0.85 alpha:1]);
+    l3.frame = CGRectMake(14, 116, 70, 24);
+    [panel addSubview:l3];
+    UISlider *sl = [[UISlider alloc] initWithFrame:CGRectMake(84, 116, 130, 24)];
+    sl.minimumValue = 0.3f; sl.maximumValue = 1.0f; sl.value = g_alpha;
+    [sl addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) {
+        g_alpha = sl.value;
+    }] forControlEvents:UIControlEventValueChanged];
+    [panel addSubview:sl];
+
+    // 一键隐藏
+    UIButton *hide = [UIButton buttonWithType:UIButtonTypeSystem];
+    hide.frame = CGRectMake(14, 152, 96, 32);
+    [hide setTitle:@"一键隐藏" forState:UIControlStateNormal];
+    hide.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    [hide setTitleColor:[UIColor colorWithRed:1 green:0.3 blue:0.25 alpha:1] forState:UIControlStateNormal];
+    hide.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1];
+    hide.layer.cornerRadius = 8;
+    [hide addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) {
+        g_espEnabled = 0; sw.on = NO;
+        panel.hidden = YES;
+        ball.alpha = 0.35;
+        printf("[esp] 已一键隐藏\n");
+    }] forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:hide];
+
+    // 收起
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    close.frame = CGRectMake(118, 152, 96, 32);
+    [close setTitle:@"收起面板" forState:UIControlStateNormal];
+    close.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    [close setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    close.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1];
+    close.layer.cornerRadius = 8;
+    [close addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) {
+        panel.hidden = YES;
+        ball.alpha = g_espEnabled ? 1.0 : 0.35;
+    }] forControlEvents:UIControlEventTouchUpInside];
+    [panel addSubview:close];
+
+    // 点球展开 / 拖球（手势走 target-action）
+    EspMenuTarget *tgt = [EspMenuTarget new];
+    tgt.win = win;
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:tgt action:@selector(onTap:)];
+    [ball addGestureRecognizer:tap];
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:tgt action:@selector(onPan:)];
+    [ball addGestureRecognizer:pan];
+    g_menuTarget = tgt;   // 持有，防止被释放
+
+    win.ball = ball;
+    win.panel = panel;
+    ball.alpha = 0.9;
+    g_menuWin = win;
+    printf("[esp] 浮空菜单已挂载（点小球开面板）\n");
+}
+
 // ───────────────────────── 挂窗口 ─────────────────────────
 static EspOverlay *g_overlay = nil;
 static void esp_attach_window(void) {
@@ -544,6 +736,7 @@ static void esp_attach_window(void) {
         win.rootViewController = [UIViewController new];
         win.hidden = NO;
         [win.rootViewController.view addSubview:g_overlay];
+        esp_install_menu();
     });
 }
 
@@ -552,7 +745,7 @@ static void esp_attach_window(void) {
 // 原因：smoba 在主线程 dlopen UnityFramework，若另一线程同时 dlsym，
 // dyld 的 ExportsTrie 还是半初始化状态 → 双线程同崩（实测 far=0x137）。
 
-#define ESP_BUILD "v5"
+#define ESP_BUILD "v5-menu"
 
 static int g_boot_stage = 0;   // 0 未开始 / 1 等待 Unity / 2 已解析
 
