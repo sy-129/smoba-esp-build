@@ -38,7 +38,7 @@ static int fake_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp,
     (void)newp; (void)newlen;
     // kern.proc.pid → 抹掉 P_TRACED / CS_DEBUGGED
     if (namelen == 4 && name[0] == CTL_KERN && name[1] == KERN_PROC &&
-        (name[2] == KERN_PROC_PID || name[2] == KERN_PROC_PIDINFO)) {
+        name[2] == KERN_PROC_PID) {
         if (oldp && oldlenp) {
             struct kinfo_proc *kp = (struct kinfo_proc *)oldp;
             memset(oldp, 0, *oldlenp);
