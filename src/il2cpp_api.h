@@ -47,4 +47,11 @@ Il2CppClass* il2cpp_find_class(const char* ns, const char* name);
 // 取 MethodInfo 的编译后入口地址（MethodInfo 首字段就是 methodPointer）
 void* il2cpp_method_pointer(MethodInfo* mi);
 
+
+// v5 追加：对象枚举相关
+typedef struct Il2CppArray Il2CppArray;
+extern Il2CppReflectionType* (*fn_il2cpp_class_get_type)(Il2CppClass*);
+extern int32_t (*fn_il2cpp_array_length)(Il2CppArray*);
+extern void (*fn_il2cpp_field_static_get_value)(void* field, void* value);
+
 #endif
