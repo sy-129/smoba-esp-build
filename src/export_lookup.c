@@ -1,0 +1,123 @@
+// export_lookup.c —— 直接读 Mach-O 的 exports trie
+//
+// 为什么不用 dlsym：
+//   smoba 主线程在 dlopen(UnityFramework) 的过程中，dyld 的 exports trie
+//   处于半初始化状态。这时候任何线程进 dlsym(RTLD_DEFAULT,…) 都会让 dyld
+//   再走一遍 mach_o::ExportsTrie::find，读到还没写好的节点 → SIGSEGV。
+//   崩溃日志里 far=0x137 / 栈落在 ExportsTrie 就是这个。
+//
+// 我们改成「镜像已经在内存里，就自己按格式把导出表读出来」：
+//   纯内存读 + 边界检查，不碰 dyld 的锁，任何时刻都安全。
+
+#include "export_lookup.h"
+#include <mach-o/loader.h>
+#include <mach-o/dyld.h>
+#include <stdint.h>
+#include <string.h>
+
+static const uint8_t *g_trie;
+static size_t         g_trieLen;
+static uintptr_t      g_imgBase;
+
+static uint64_t read_uleb(const uint8_t **p, const uint8_t *end) {
+    uint64_t v = 0;
+    int shift = 0;
+    while (*p < end) {
+        uint8_t b = *(*p)++;
+        v |= (uint64_t)(b & 0x7f) << shift;
+        if (!(b & 0x80)) break;
+        shift += 7;
+        if (shift > 63) break;
+    }
+    return v;
+}
+
+static void *trie_walk(uint32_t nodeOff, char *acc, size_t accLen,
+                       const char *target, size_t targetLen) {
+    const uint8_t *p = g_trie + nodeOff;
+    const uint8_t *end = g_trie + g_trieLen;
+    if (p >= end) return NULL;
+
+    uint64_t termSize = read_uleb(&p, end);
+    if (p + termSize > end) return NULL;
+    const uint8_t *termEnd = p + termSize;
+
+    if (termSize > 0) {
+        const uint8_t *tp = p;
+        uint64_t flags = read_uleb(&tp, termEnd);
+        uint64_t addr = 0;
+        int reexport = (flags & 0x08) != 0;
+        int stub     = (flags & 0x10) != 0;
+        if (!reexport) addr = read_uleb(&tp, termEnd);
+        if (!reexport && !stub && accLen == targetLen && memcmp(acc, target, targetLen) == 0)
+            return (void *)(g_imgBase + (uintptr_t)addr);
+    }
+
+    p = termEnd;
+    if (p >= end) return NULL;
+    uint8_t childCount = *p++;
+    for (int i = 0; i < childCount; i++) {
+        size_t nl = 0;
+        while (p < end && *p != 0 && accLen + nl < 4090) { acc[accLen + nl] = (char)*p; p++; nl++; }
+        if (p >= end) return NULL;
+        p++;                              // 跳过结尾 0
+        acc[accLen + nl] = 0;
+        uint64_t child = read_uleb(&p, end);
+
+        size_t cmpLen = (accLen + nl < targetLen) ? accLen + nl : targetLen;
+        if (cmpLen == 0 || memcmp(acc, target, cmpLen) == 0) {
+            void *r = trie_walk((uint32_t)child, acc, accLen + nl, target, targetLen);
+            if (r) return r;
+        }
+    }
+    return NULL;
+}
+
+void *esp_find_export(const char *imageSubstr, const char *symbol) {
+    if (!symbol) return NULL;
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (!nm) continue;
+        if (imageSubstr && !strstr(nm, imageSubstr)) continue;
+
+        const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        if (!mh || mh->magic != MH_MAGIC_64) continue;
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+
+        uint64_t segVm = 0, segOff = 0;
+        int haveSeg = 0, haveExp = 0;
+        uint32_t expOff = 0, expSize = 0;
+
+        const uint8_t *c = (const uint8_t *)(mh + 1);
+        for (uint32_t k = 0; k < mh->ncmds; k++) {
+            const struct load_command *lc = (const struct load_command *)c;
+            if (lc->cmdsize == 0) break;
+            if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64 *sg = (const struct segment_command_64 *)lc;
+                if (strcmp(sg->segname, "__LINKEDIT") == 0) {
+                    segVm = sg->vmaddr; segOff = sg->fileoff; haveSeg = 1;
+                }
+            } else if (lc->cmd == LC_DYLD_INFO_ONLY || lc->cmd == LC_DYLD_INFO) {
+                const struct dyld_info_command *di = (const struct dyld_info_command *)lc;
+                if (di->export_size) { expOff = di->export_off; expSize = di->export_size; haveExp = 1; }
+            } else if (lc->cmd == LC_DYLD_EXPORTS_TRIE) {
+                const struct linkedit_data_command *ld = (const struct linkedit_data_command *)lc;
+                if (ld->datasize) { expOff = ld->dataoff; expSize = ld->datasize; haveExp = 1; }
+            }
+            c += lc->cmdsize;
+        }
+        if (!haveSeg || !haveExp || expSize < 2) continue;
+
+        uintptr_t base = (uintptr_t)mh + (uintptr_t)slide;
+        g_trie = (const uint8_t *)(base + (uintptr_t)segVm - (uintptr_t)segOff) + expOff;
+        g_trieLen = expSize;
+        g_imgBase = base;
+
+        char acc[4096];
+        memset(acc, 0, sizeof(acc));
+        void *r = trie_walk(0, acc, 0, symbol, strlen(symbol));
+        if (r) return r;
+    }
+    return NULL;
+}

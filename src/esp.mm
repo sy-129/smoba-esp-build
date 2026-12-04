@@ -35,7 +35,7 @@ extern void anti_detect_install(void);
 #define ESP_MAX_POINTS    420        // 世界坐标点上限
 #define ESP_MAX_BOXES     64
 #define ESP_MAX_ARROWS    48
-#define ESP_BUILD         "v17-clean"
+#define ESP_BUILD         "v18-nodlsym"
 #define ESP_NO_UI         1          // 1 = 不建球/面板，屏幕上零界面、零遮挡、零吞触摸
 
 // ───────────── 状态 ─────────────
@@ -73,6 +73,7 @@ static int g_maxBoxes = ESP_MAX_BOXES;
 static volatile int g_thermalLow = 0;
 
 static void esp_try_parse(void);   // 前置声明：菜单开关里会调
+static void esp_pulse(int n);      // 前置声明：首帧出框时用
 static uint64_t g_loadTime = 0;   // dylib 加载时刻
 static Il2CppObject *invoke0(MethodInfo *mi, void *self);   // 前置声明
 static void esp_relayout(void);    // 前置声明：菜单装配后会调
@@ -674,11 +675,7 @@ static UIWindow *host_window(void) {
     if ((boxIdx > 0 || arrowIdx > 0) && !g_firstDraw) {
         g_firstDraw = 1;
         printf("[esp] 首帧出框 box=%d arrow=%d vp=%d\n", boxIdx, arrowIdx, g_vpOk);
-        if (@available(iOS 10.0, *)) {
-            UIImpactFeedbackGenerator *h = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleHeavy];
-            [h prepare]; [h impactOccurred];
-        }
-        AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+        esp_pulse(5);
     }
 
     (void)cam2; (void)tsnap;
@@ -1042,6 +1039,20 @@ static void esp_parse_retry(void) {
                    dispatch_get_main_queue(), ^{ if (g_espEnabled) esp_try_parse(); });
 }
 
+// ───── 振动码：零界面版的唯一反馈通道 ─────
+//   1 下 = 开始解析        2 下 = il2cpp 符号绑定成功
+//   3 下 = domain + assemblies 就绪
+//   4 下 = 类/相机解析成功  5 下 = 首帧出框
+static void esp_pulse(int n) {
+    for (int i = 0; i < n; i++) {
+        int k = i;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((0.16 * k) * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+                           AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+                       });
+    }
+}
+
 static void esp_try_parse(void) {
     if (g_ready || g_parseBusy) return;
 
@@ -1054,11 +1065,20 @@ static void esp_try_parse(void) {
         return;
     }
     g_parseBusy = 1;
+    esp_pulse(1);                                  // 1 下：开始解析
 
     if (!il2cpp_api_init()) { printf("[esp] 符号未导出，3 秒后重试\n"); esp_parse_retry(); return; }
+    esp_pulse(2);                                  // 2 下：符号全部绑定（不用 dlsym）
 
     Il2CppDomain *dom = fn_il2cpp_domain_get();   // 这一步只读全局，安全
     if (!dom) { printf("[esp] domain 还是空，3 秒后重试\n"); esp_parse_retry(); return; }
+
+    // 引擎半初始化时 assemblies 还是空表，这时候去遍历 = 读到脏指针。
+    // 先只看数量，够了才继续。
+    size_t asmN = 0;
+    Il2CppAssembly **asms = fn_il2cpp_domain_get_assemblies(dom, &asmN);
+    if (!asms || asmN < 8) { printf("[esp] assemblies 未就绪 n=%zu，3 秒后重试\n", asmN); esp_parse_retry(); return; }
+    esp_pulse(3);                                  // 3 下：domain + assemblies 就绪
 
     esp_resolve();
     if (!g_clsCamera || (!g_miW2S && (g_offW2C == (size_t)-1 || g_offProj == (size_t)-1))) {
@@ -1066,6 +1086,9 @@ static void esp_try_parse(void) {
         esp_parse_retry();
         return;
     }
+
+    if (!g_clsTransform || !g_miGetPosition) { printf("[esp] Transform 未解析到，3 秒后重试\n"); esp_parse_retry(); return; }
+    esp_pulse(4);                                  // 4 下：类与方法全部拿到
 
     anti_detect_install();
     fn_il2cpp_thread_attach(dom);
@@ -1125,14 +1148,7 @@ __attribute__((unused)) static void esp_boot_poll(void) {
                 anti_detect_install();
                 fn_il2cpp_thread_attach(dom);
 
-                // 可选：W2S 拦截（Dobby 在就绪期才 dlsym，避开 dyld 活跃窗口）
-                void *sym = dlsym(RTLD_DEFAULT, "DobbyHook");
-                if (sym && g_miW2S) {
-                    typedef int (*dh_t)(void *, void *, void **);
-                    void *fnW2S = il2cpp_method_pointer(g_miW2S);
-                    if (fnW2S && ((dh_t)sym)(fnW2S, (void *)hook_w2s, (void **)&g_orig_w2s) == 0)
-                        printf("[esp] W2S 拦截已挂 %p\n", fnW2S);
-                }
+                // v18：不再尝试任何 hook —— dlsym/dlopen 全程不碰
 
                 g_ready = 1;
                 pthread_t th;

@@ -1,8 +1,9 @@
-// il2cpp_api.mm —— dlsym 绑定实现
+// il2cpp_api.mm —— 导出表绑定实现（不用 dlsym）
 #include "il2cpp_api.h"
 #include <dlfcn.h>
 #include <string.h>
 #include <stdio.h>
+#include "export_lookup.h"
 
 Il2CppDomain*   (*fn_il2cpp_domain_get)(void) = NULL;
 Il2CppAssembly** (*fn_il2cpp_domain_get_assemblies)(const Il2CppDomain*, size_t*) = NULL;
@@ -28,8 +29,16 @@ void (*fn_il2cpp_field_static_get_value)(void* field, void* value) = NULL;
 
 const char*     (*fn_il2cpp_class_get_name)(Il2CppClass*) = NULL;
 
+// 先从 UnityFramework 的导出表里取；取不到再扫全部镜像。
+// 全程不调 dlsym / dlopen —— 这是 v3 崩在 ExportsTrie 的根因。
+static void *bind_sym(const char *name) {
+    void *p = esp_find_export("UnityFramework", name);
+    if (!p) p = esp_find_export(NULL, name);
+    return p;
+}
+
 #define BIND(sym) do { \
-    *(void**)&fn_##sym = dlsym(RTLD_DEFAULT, #sym); \
+    *(void**)&fn_##sym = bind_sym(#sym); \
     if (!fn_##sym) { missing++; miss = #sym; } \
 } while (0)
 
@@ -37,10 +46,10 @@ int il2cpp_api_init(void) {
     int missing = 0; const char* miss = NULL;
 
     // v5：枚举对象用，缺了不算致命
-    *(void**)&fn_il2cpp_class_get_type = dlsym(RTLD_DEFAULT, "il2cpp_class_get_type");
-    *(void**)&fn_il2cpp_type_get_object = dlsym(RTLD_DEFAULT, "il2cpp_type_get_object");
-    *(void**)&fn_il2cpp_array_length = dlsym(RTLD_DEFAULT, "il2cpp_array_length");
-    *(void**)&fn_il2cpp_field_static_get_value = dlsym(RTLD_DEFAULT, "il2cpp_field_static_get_value");
+    *(void**)&fn_il2cpp_class_get_type = bind_sym("il2cpp_class_get_type");
+    *(void**)&fn_il2cpp_type_get_object = bind_sym("il2cpp_type_get_object");
+    *(void**)&fn_il2cpp_array_length = bind_sym("il2cpp_array_length");
+    *(void**)&fn_il2cpp_field_static_get_value = bind_sym("il2cpp_field_static_get_value");
 
     BIND(il2cpp_domain_get);
     BIND(il2cpp_domain_get_assemblies);
@@ -61,7 +70,7 @@ int il2cpp_api_init(void) {
     BIND(il2cpp_class_get_name);
     // v5 追加
     // thread_detach 可缺，Unity 有的版本没导
-    *(void**)&fn_il2cpp_thread_detach = dlsym(RTLD_DEFAULT, "il2cpp_thread_detach");
+    *(void**)&fn_il2cpp_thread_detach = bind_sym("il2cpp_thread_detach");
 
     if (missing) { printf("[esp] il2cpp 缺符号: %s\n", miss); return 0; }
     return 1;
