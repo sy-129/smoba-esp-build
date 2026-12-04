@@ -34,7 +34,7 @@ extern void anti_detect_install(void);
 #define ESP_MAX_POINTS    420        // 世界坐标点上限
 #define ESP_MAX_BOXES     64
 #define ESP_MAX_ARROWS    48
-#define ESP_BUILD         "v11-allwin"
+#define ESP_BUILD         "v12-lazy"
 
 // ───────────── 状态 ─────────────
 typedef struct { Vec3 pos, vel; uint64_t t; int valid, used; } Track;
@@ -59,6 +59,7 @@ static volatile float g_maxDist = 1500.0f;   // 只画这个距离内
 static int g_maxBoxes = ESP_MAX_BOXES;
 static volatile int g_thermalLow = 0;
 
+static void esp_try_parse(void);   // 前置声明：菜单开关里会调
 static uint64_t now_ms(void) { return (uint64_t)(CACurrentMediaTime() * 1000.0); }
 
 // ───────────── 矩阵 ─────────────
@@ -502,6 +503,7 @@ static UIWindow *host_window(void) {
 
 // ───────────── 浮空菜单（挂在同一个 host 上） ─────────────
 static UIView *g_menuHost = nil;
+static UIView *g_menuLayer = nil;
 static UIView *g_ball = nil, *g_panel = nil;
 
 @interface EspHitView : UIView
@@ -576,6 +578,7 @@ static void esp_install_menu(UIWindow *host) {
     layer.userInteractionEnabled = YES;
     layer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [host addSubview:layer];
+    g_menuLayer = layer;
 
     CGRect b = hr;
     UIView *ball = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 56, 56)];
@@ -609,6 +612,7 @@ static void esp_install_menu(UIWindow *host) {
     [sw addAction:[UIAction actionWithHandler:^(__kindof UIAction *a) {
         g_espEnabled = sw.isOn ? 1 : 0;
         printf("[esp] 透视开关 -> %d\n", g_espEnabled);
+        if (g_espEnabled) esp_try_parse();      // 打开时才解析 il2cpp
     }] forControlEvents:UIControlEventValueChanged];
     [panel addSubview:sw];
 
@@ -683,7 +687,7 @@ static void esp_vibrate(void) {
                    dispatch_get_main_queue(), ^{ AudioServicesPlaySystemSound(kSystemSoundID_Vibrate); });
 }
 
-static void esp_show_proof_alert(void) {
+__attribute__((unused)) static void esp_show_proof_alert(void) {
     UIWindow *w = host_window();
     UIViewController *root = w.rootViewController;
     if (!root) { printf("[esp] 自证失败：拿不到 rootViewController\n"); return; }
@@ -704,7 +708,7 @@ static void esp_show_proof_alert(void) {
 }
 
 // 屏幕上钉一个红块，只要库加载就一定看得到（连 window 尺寸都不依赖）
-static void esp_show_proof_block(void) {
+__attribute__((unused)) static void esp_show_proof_block(void) {
     UIWindow *w = host_window();
     if (!w) return;
     CGRect r = w.bounds;
@@ -759,18 +763,9 @@ static void esp_attach_all(void) {
         }
         [w bringSubviewToFront:g_overlay];
 
+        if (g_menuLayer && !g_menuLayer.superview) g_menuInstalled = 0;   // 宿主窗口没了就重挂
         if (!g_menuInstalled) esp_install_menu(w);
 
-        // 红块：每个窗口都钉一块，总有一块可见
-        if (![w viewWithTag:0xE5B10C]) {
-            UIView *blk = [[UIView alloc] initWithFrame:CGRectMake(16, 16, 64, 64)];
-            blk.backgroundColor = [UIColor colorWithRed:1 green:0.1 blue:0.1 alpha:0.95];
-            blk.layer.cornerRadius = 8;
-            blk.userInteractionEnabled = NO;
-            blk.tag = 0xE5B10C;
-            [w addSubview:blk];
-            [w bringSubviewToFront:blk];
-        }
         hung++;
     }
 
@@ -785,8 +780,46 @@ static void esp_attach_all(void) {
                    dispatch_get_main_queue(), ^{ esp_attach_all(); });
 }
 
+// ───────────── il2cpp 懒加载（把崩溃窗口彻底绕开） ─────────────
+// v11 的崩溃原因：删掉门闸后 2 秒就去调 il2cpp，那时 Unity 还没初始化完。
+// 现在改成：只有用户打开「启用透视」时才解析，那时游戏早已运行，il2cpp 必然就绪。
+static volatile int g_parseBusy = 0;
+
+static void esp_try_parse(void);
+
+static void esp_parse_retry(void) {
+    g_parseBusy = 0;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ if (g_espEnabled) esp_try_parse(); });
+}
+
+static void esp_try_parse(void) {
+    if (g_ready || g_parseBusy) return;
+    g_parseBusy = 1;
+
+    if (!il2cpp_api_init()) { printf("[esp] 符号未导出，3 秒后重试\n"); esp_parse_retry(); return; }
+
+    Il2CppDomain *dom = fn_il2cpp_domain_get();   // 这一步只读全局，安全
+    if (!dom) { printf("[esp] domain 还是空，3 秒后重试\n"); esp_parse_retry(); return; }
+
+    esp_resolve();
+    if (!g_clsCamera || (!g_miW2S && (g_offW2C == (size_t)-1 || g_offProj == (size_t)-1))) {
+        printf("[esp] Camera 未就绪，3 秒后重试\n");
+        esp_parse_retry();
+        return;
+    }
+
+    anti_detect_install();
+    fn_il2cpp_thread_attach(dom);
+    g_ready = 1;
+    pthread_t th;
+    pthread_create(&th, NULL, sample_thread, NULL);
+    printf("[esp] 解析成功，开始采样\n");
+    g_parseBusy = 0;
+}
+
 // ───────────── 就绪门闸 ─────────────
-static int unity_view_ready(void) {
+__attribute__((unused)) static int unity_view_ready(void) {
     for (UIWindow *w in UIApplication.sharedApplication.windows) {
         UIView *v = w.rootViewController.view ? w.rootViewController.view : w;
         if (!v) continue;
@@ -801,7 +834,7 @@ static int unity_view_ready(void) {
 
 static int g_bootTries = 0;
 
-static void esp_boot_poll(void) {
+__attribute__((unused)) static void esp_boot_poll(void) {
     g_bootTries++;   // 不再判断 Unity 视图，直接试；失败就重试
     if (il2cpp_api_init()) {
         Il2CppDomain *dom = fn_il2cpp_domain_get();
@@ -845,11 +878,7 @@ __attribute__((constructor)) static void esp_init(void) {
     // ① 立刻开始全窗口挂载（不等任何条件）
     dispatch_async(dispatch_get_main_queue(), ^{ esp_attach_all(); });
 
-    // ② 1.5 秒后弹自证窗（红块已经能看见了）
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ esp_show_proof_alert(); });
-
-    // ③ il2cpp 解析
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ esp_boot_poll(); });
+    // ② 兜底：45 秒后如果开关还被打开却没解析过，就自动试一次
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ if (g_espEnabled) esp_try_parse(); });
 }
