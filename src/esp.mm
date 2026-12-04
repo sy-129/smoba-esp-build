@@ -103,6 +103,12 @@ static int unbox_vec3(Il2CppObject *b, Vec3 *o) {
     return 1;
 }
 
+// 调无参方法并把返回值当 Vector3 解出
+static int invoke_vec3(MethodInfo *mi, void *self, Vec3 *out) {
+    if (!mi) return 0;
+    return unbox_vec3(invoke0(mi, self), out);
+}
+
 static int world_to_screen(Vec3 w, CGPoint *out, CGSize screenPx) {
     if (!g_miW2S || !g_camObj) return 0;
     Il2CppObject *exc = NULL;
