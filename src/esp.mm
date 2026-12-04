@@ -537,33 +537,32 @@ static void *sample_thread(void *arg) {
 // ───────────────────────── 浮空菜单 ─────────────────────────
 // 设计：小球常驻（40pt），点开展面板；窗口只在球/面板范围内接收触摸，
 // 其余位置 hitTest 返回 nil → 事件透传给游戏，操作完全不受影响。
-@class EspMenuWindow;
 @interface EspMenuTarget : NSObject
-@property (nonatomic, weak) EspMenuWindow *win;
+@property (nonatomic, weak) UIView *ball;
+@property (nonatomic, weak) UIView *panel;
 @end
 
 @implementation EspMenuTarget
 - (void)onTap:(UITapGestureRecognizer *)g {
-    EspMenuWindow *w = self.win;
-    if (!w || !w.panel) return;
-    w.panel.hidden = !w.panel.hidden;
-    if (!w.panel.hidden) {
+    UIView *panel = self.panel, *ball = self.ball;
+    if (!panel || !ball) return;
+    panel.hidden = !panel.hidden;
+    if (!panel.hidden) {
         CGFloat h = UIScreen.mainScreen.bounds.size.height;
-        w.panel.center = CGPointMake(UIScreen.mainScreen.bounds.size.width / 2,
-                                     MIN(MAX(w.ball.center.y, 110), h - 110));
+        panel.center = CGPointMake(UIScreen.mainScreen.bounds.size.width / 2,
+                                   MIN(MAX(ball.center.y, 110), h - 110));
     }
 }
 - (void)onPan:(UIPanGestureRecognizer *)g {
-    EspMenuWindow *w = self.win;
-    if (!w || !w.ball) return;
-    UIView *ball = w.ball;
+    UIView *panel = self.panel, *ball = self.ball;
+    if (!panel || !ball) return;
     CGPoint d = [g translationInView:ball.superview];
     ball.center = CGPointMake(ball.center.x + d.x, ball.center.y + d.y);
     [g setTranslation:CGPointZero inView:ball.superview];
-    if (!w.panel.hidden) {
+    if (!panel.hidden) {
         CGFloat h = UIScreen.mainScreen.bounds.size.height;
-        w.panel.center = CGPointMake(UIScreen.mainScreen.bounds.size.width / 2,
-                                     MIN(MAX(ball.center.y, 110), h - 110));
+        panel.center = CGPointMake(UIScreen.mainScreen.bounds.size.width / 2,
+                                   MIN(MAX(ball.center.y, 110), h - 110));
     }
 }
 @end
@@ -702,7 +701,8 @@ static void esp_install_menu(void) {
 
     // 点球展开 / 拖球（手势走 target-action）
     EspMenuTarget *tgt = [EspMenuTarget new];
-    tgt.win = win;
+    tgt.ball = ball;
+    tgt.panel = panel;
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:tgt action:@selector(onTap:)];
     [ball addGestureRecognizer:tap];
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:tgt action:@selector(onPan:)];
