@@ -439,23 +439,51 @@ static void esp_attach_window(void) {
     });
 }
 
-__attribute__((constructor)) static void esp_init(void) {
-    printf("[esp] 已注入 pid=%d（只读版，零 hook）\n", getpid());
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        for (int i = 0; i < 600; i++) {
-            if (il2cpp_api_init()) break;
-            usleep(100 * 1000);
-        }
-        if (!fn_il2cpp_domain_get) { printf("[esp] UnityFramework 未就绪\n"); return; }
+// ───────────────────────── 启动 ─────────────────────────
+// 关键修复：dlsym 必须在主线程串行执行。
+// 原因：smoba 在主线程 dlopen UnityFramework，若另一线程同时 dlsym，
+// dyld 的 ExportsTrie 还是半初始化状态 → 双线程同崩（实测 far=0x137）。
+
+static int g_boot_stage = 0;   // 0 未开始 / 1 等待 Unity / 2 已解析
+
+static void esp_boot_poll(void) {
+    if (g_boot_stage == 0) {
+        // 先给 dlopen 留出窗口，再在主线程试解析
+        g_boot_stage = 1;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ esp_boot_poll(); });
+        return;
+    }
+    if (il2cpp_api_init()) {              // 主线程内调用 → 与 dlopen 串行
+        g_boot_stage = 2;
         Il2CppDomain *dom = fn_il2cpp_domain_get();
         if (dom) fn_il2cpp_thread_attach(dom);
-
         esp_resolve();
-        g_ready = 1;
         esp_attach_window();
-
+        g_ready = 1;
         pthread_t th;
         pthread_create(&th, NULL, sample_thread, NULL);
         printf("[esp] 运行中：采样 %dHz / 绘制 %dHz\n", ESP_SAMPLE_HZ, ESP_DRAW_FPS);
-    });
+        return;
+    }
+    static int tries = 0;
+    if (++tries < 240) {                  // 最多等 60 秒，间隔 250ms
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{ esp_boot_poll(); });
+    } else {
+        printf("[esp] UnityFramework 60 秒内未就绪，停用\n");
+    }
+}
+
+__attribute__((constructor)) static void esp_init(void) {
+    // 重复注入保护：同一路径的副本只留一个干活，其余自我停用
+    if (getenv("ESP_ACTIVE")) {
+        printf("[esp] 检测到重复注入（esp (2).dylib 之类），本副本停用\n");
+        return;
+    }
+    setenv("ESP_ACTIVE", "1", 1);
+
+    printf("[esp] 已注入 pid=%d（只读版，零 hook）\n", getpid());
+    // 从主线程起步：dlopen 也在主线程，天然串行，避开 dyld 竞争
+    dispatch_async(dispatch_get_main_queue(), ^{ esp_boot_poll(); });
 }
