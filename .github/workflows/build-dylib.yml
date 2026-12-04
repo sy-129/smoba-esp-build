@@ -29,6 +29,7 @@ jobs:
       - name: 编 esp.dylib
         run: |
           set -e
+          mkdir -p build
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           xcrun --sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=15.0 \
             -isysroot "$SDK" -dynamiclib -fobjc-arc -O2 \
