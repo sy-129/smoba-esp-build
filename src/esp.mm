@@ -61,6 +61,7 @@ static volatile int g_thermalLow = 0;
 
 static void esp_try_parse(void);   // 前置声明：菜单开关里会调
 static void esp_relayout(void);    // 前置声明：菜单装配后会调
+static int  unity_view_ready(void); // 前置声明：解析前的硬判据
 static int  g_ballManual = 0;      // 用户拖过球就不再自动摆位
 static uint64_t now_ms(void) { return (uint64_t)(CACurrentMediaTime() * 1000.0); }
 
