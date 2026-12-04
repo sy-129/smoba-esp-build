@@ -35,7 +35,7 @@ extern void anti_detect_install(void);
 #define ESP_MAX_POINTS    420        // 世界坐标点上限
 #define ESP_MAX_BOXES     64
 #define ESP_MAX_ARROWS    48
-#define ESP_BUILD         "v22-fix"
+#define ESP_BUILD         "v23-polish"
 #define ESP_NO_UI         1          // 1 = 不建球/面板，屏幕上零界面、零遮挡、零吞触摸
 #define ESP_NO_PARSE      0          // 0 = 正常解析
 #define ESP_NO_ANTIDETECT 1          // 1 = 不装 anti_detect（它给 access/sysctl 挂钩，正撞资源导出）
@@ -618,13 +618,33 @@ static UIWindow *host_window(void) {
     }
     pthread_mutex_unlock(&g_lock);
 
-    int boxIdx = 0, arrowIdx = 0;
+    // 先按距离排序：近的先画，重叠的自然被挤掉，屏幕不会糊成一片
+    float dists[ESP_MAX_POINTS];
+    int   order[ESP_MAX_POINTS];
     for (int i = 0; i < snapN; i++) {
         Vec3 w = snap[i];
-        float dist = haveCam2
+        dists[i] = haveCam2
             ? sqrtf((w.x - camPos.x) * (w.x - camPos.x) + (w.z - camPos.z) * (w.z - camPos.z))
             : 0.0f;
+        order[i] = i;
+    }
+    for (int i = 1; i < snapN; i++) {
+        int k = order[i], j = i - 1;
+        while (j >= 0 && dists[order[j]] > dists[k]) { order[j + 1] = order[j]; j--; }
+        order[j + 1] = k;
+    }
+
+    // 已画位置：16px 内重复的直接跳过（上千个骨骼点同时命中时靠它收干净）
+    CGPoint drawn[ESP_MAX_BOXES];
+    int drawnN = 0;
+
+    int boxIdx = 0, arrowIdx = 0;
+    for (int oi = 0; oi < snapN; oi++) {
+        int i = order[oi];
+        Vec3 w = snap[i];
+        float dist = dists[i];
         if (dist > g_maxDist) continue;
+        if (fabsf(w.y) > 200.0f) continue;      // 明显不是地面上的单位
 
         CGPoint sp = CGPointZero;
         int side = 0;
@@ -640,6 +660,12 @@ static UIWindow *host_window(void) {
         BOOL onScreen = (side == 1) && sp.x > 0 && sp.y > 0 && sp.x < pt.width && sp.y < pt.height;
 
         if (onScreen && boxIdx < g_maxBoxes) {
+            int dup = 0;
+            for (int k = 0; k < drawnN; k++) {
+                if (hypotf(drawn[k].x - sp.x, drawn[k].y - sp.y) < 16.0f) { dup = 1; break; }
+            }
+            if (dup) continue;
+            drawn[drawnN++] = sp;
             float dist2 = haveCam2 ? dist : 800.0f;
             float bh = fmaxf(18.0f, 320.0f / fmaxf(dist2, 1.0f));
             float bw = bh * 0.5f;
