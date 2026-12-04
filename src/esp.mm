@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
 
 #include "il2cpp_api.h"
 
@@ -34,7 +35,7 @@ extern void anti_detect_install(void);
 #define ESP_MAX_POINTS    420        // 世界坐标点上限
 #define ESP_MAX_BOXES     64
 #define ESP_MAX_ARROWS    48
-#define ESP_BUILD         "v14-stable"
+#define ESP_BUILD         "v15-status"
 
 // ───────────── 状态 ─────────────
 typedef struct { Vec3 pos, vel; uint64_t t; int valid, used; } Track;
@@ -60,6 +61,7 @@ static int g_maxBoxes = ESP_MAX_BOXES;
 static volatile int g_thermalLow = 0;
 
 static void esp_try_parse(void);   // 前置声明：菜单开关里会调
+static uint64_t g_loadTime = 0;   // dylib 加载时刻
 static void esp_relayout(void);    // 前置声明：菜单装配后会调
 static int  unity_view_ready(void); // 前置声明：解析前的硬判据
 static int  g_ballManual = 0;      // 用户拖过球就不再自动摆位
@@ -340,7 +342,7 @@ static void *sample_thread(void *arg) {
             pthread_mutex_unlock(&g_lock);
 
             if (tick % 3 == 0) sample_actors();          // 3.3Hz 精确一路
-            if (tick % 2 == 0) sample_transforms(600);   // 5Hz 全量一路
+            if (tick % 2 == 0) sample_transforms(3000);  // 5Hz 全量一路
             tick++;
         }
         usleep(1000 * 1000 / ESP_SAMPLE_HZ);
@@ -508,6 +510,7 @@ static UIWindow *host_window(void) {
 static UIView *g_menuHost = nil;
 static UIView *g_menuLayer = nil;
 static UIView *g_ball = nil, *g_panel = nil;
+static UILabel *g_statusLbl = nil;
 
 @interface EspHitView : UIView
 @property (nonatomic, weak) UIView *passA;
@@ -597,7 +600,7 @@ static void esp_install_menu(UIView *host) {
     [ball addSubview:bt];
     [layer addSubview:ball];
 
-    UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 240, 210)];
+    UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 240, 226)];
     panel.center = CGPointMake(b.size.width / 2, b.size.height / 2);
     panel.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.94];
     panel.layer.cornerRadius = 14;
@@ -659,6 +662,11 @@ static void esp_install_menu(UIView *host) {
     UILabel *tip = mkLabel(@"点「透」展开 / 拖动可移位", 11, [UIColor colorWithWhite:0.6 alpha:1]);
     tip.frame = CGRectMake(14, 174, 210, 18);
     [panel addSubview:tip];
+
+    // 实时状态行：直接告诉你卡在哪一步
+    g_statusLbl = mkLabel(@"状态：初始化", 11, [UIColor colorWithRed:0.3 green:0.9 blue:0.5 alpha:1]);
+    g_statusLbl.frame = CGRectMake(14, 194, 214, 18);
+    [panel addSubview:g_statusLbl];
 
     EspMenuTarget *tgt = [EspMenuTarget new];
     tgt.ball = ball; tgt.panel = panel;
@@ -808,6 +816,7 @@ static void esp_attach_all(void) {
         if (mr.size.width >= 2 && !CGRectEqualToRect(g_menuLayer.frame, mr))
             g_menuLayer.frame = mr;
         esp_relayout();
+        esp_update_status();
     }
 
     if (hung && !g_proofShown) {
@@ -869,7 +878,20 @@ static void esp_try_parse(void) {
 }
 
 // ───────────── 就绪门闸 ─────────────
+// 只读镜像列表：不碰 dlsym，任何时刻都安全
+static int unity_image_loaded(void) {
+    uint32_t n = _dyld_image_count();
+    for (uint32_t i = 0; i < n; i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (nm && strstr(nm, "UnityFramework")) return 1;
+    }
+    return 0;
+}
+
 static int unity_view_ready(void) {
+    // 判据一：UnityFramework 镜像已加载，且库加载后已过 12 秒（il2cpp_init 早完成）
+    if (unity_image_loaded() && (now_ms() - g_loadTime > 12000)) return 1;
+
     for (UIWindow *w in UIApplication.sharedApplication.windows) {
         UIView *v = w.rootViewController.view ? w.rootViewController.view : w;
         if (!v) continue;
@@ -923,6 +945,7 @@ __attribute__((unused)) static void esp_boot_poll(void) {
 __attribute__((constructor)) static void esp_init(void) {
     if (getenv("ESP_ACTIVE")) { printf("[esp] 重复注入，本副本停用\n"); return; }
     setenv("ESP_ACTIVE", "1", 1);
+    g_loadTime = now_ms();
     printf("[esp] 已注入 pid=%d build=%s\n", getpid(), ESP_BUILD);
 
     // ① 立刻开始全窗口挂载（不等任何条件）
