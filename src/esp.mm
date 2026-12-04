@@ -34,7 +34,7 @@ extern void anti_detect_install(void);
 #define ESP_MAX_POINTS    420        // 世界坐标点上限
 #define ESP_MAX_BOXES     64
 #define ESP_MAX_ARROWS    48
-#define ESP_BUILD         "v12-lazy"
+#define ESP_BUILD         "v13-orient"
 
 // ───────────── 状态 ─────────────
 typedef struct { Vec3 pos, vel; uint64_t t; int valid, used; } Track;
@@ -60,6 +60,8 @@ static int g_maxBoxes = ESP_MAX_BOXES;
 static volatile int g_thermalLow = 0;
 
 static void esp_try_parse(void);   // 前置声明：菜单开关里会调
+static void esp_relayout(void);    // 前置声明：菜单装配后会调
+static int  g_ballManual = 0;      // 用户拖过球就不再自动摆位
 static uint64_t now_ms(void) { return (uint64_t)(CACurrentMediaTime() * 1000.0); }
 
 // ───────────── 矩阵 ─────────────
@@ -546,6 +548,7 @@ static UIView *g_ball = nil, *g_panel = nil;
 - (void)onPan:(UIPanGestureRecognizer *)g {
     UIView *ball = self.ball, *panel = self.panel;
     if (!ball) return;
+    g_ballManual = 1;
     CGPoint d = [g translationInView:ball.superview];
     ball.center = CGPointMake(ball.center.x + d.x, ball.center.y + d.y);
     [g setTranslation:CGPointZero inView:ball.superview];
@@ -566,7 +569,7 @@ static UILabel *mkLabel(NSString *text, CGFloat size, UIColor *c) {
 
 static int g_menuInstalled = 0;
 
-static void esp_install_menu(UIWindow *host) {
+static void esp_install_menu(UIView *host) {
     if (g_menuInstalled || !host) return;
     g_menuInstalled = 1;
     g_menuHost = host;
@@ -671,9 +674,7 @@ static void esp_install_menu(UIWindow *host) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         panel.hidden = YES;
-        CGSize s2 = host.bounds.size;
-        if (s2.width < 2) s2 = UIScreen.mainScreen.bounds.size;
-        ball.center = CGPointMake(s2.width - 40, s2.height * 0.35);
+        esp_relayout();
     });
     printf("[esp] 菜单已挂到游戏窗口（%s）\n", class_getName(object_getClass(host)));
 }
@@ -728,6 +729,21 @@ static EspOverlay *g_overlay = nil;
 static int g_attachTries = 0;
 static BOOL g_proofShown = NO;
 
+static void esp_relayout(void) {
+    UIView *host = g_menuLayer ? g_menuLayer.superview : nil;
+    CGSize sz = host ? host.bounds.size : UIScreen.mainScreen.bounds.size;
+    if (sz.width < 2 || sz.height < 2) return;
+
+    if (g_ball && !g_ballManual) {
+        CGPoint want = CGPointMake(sz.width - 40, sz.height * 0.35);
+        if (hypotf(g_ball.center.x - want.x, g_ball.center.y - want.y) > 1.0f)
+            g_ball.center = want;
+    }
+    if (g_panel && !g_panel.hidden) {
+        g_panel.center = CGPointMake(sz.width / 2, sz.height / 2);
+    }
+}
+
 static NSArray<UIWindow *> *all_windows(void) {
     NSMutableArray *out = [NSMutableArray array];
     UIApplication *app = UIApplication.sharedApplication;
@@ -752,21 +768,39 @@ static void esp_attach_all(void) {
         if (r.size.width < 2 || r.size.height < 2) r = UIScreen.mainScreen.bounds;
         if (r.size.width < 2) continue;
 
+        // 挂载目标：优先 rootViewController.view —— 它带着游戏自己的旋转，
+        // 子视图加进去文字才是正的；启动早期它还是 0x0 时退回 window 保证可见
+        UIView *target = w.rootViewController.view;
+        if (!target || target.bounds.size.width < 2) target = w;
+
+        CGRect tr = target.bounds;
+        if (tr.size.width < 2) tr = UIScreen.mainScreen.bounds;
+
         if (!g_overlay) {
-            g_overlay = [[EspOverlay alloc] initWithFrame:r];
+            g_overlay = [[EspOverlay alloc] initWithFrame:tr];
             g_overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         }
-        if (g_overlay.superview != w) {
+        if (g_overlay.superview != target) {
             [g_overlay removeFromSuperview];
-            g_overlay.frame = r;
-            [w addSubview:g_overlay];
+            g_overlay.frame = tr;
+            [target addSubview:g_overlay];
+        } else if (!CGRectEqualToRect(g_overlay.frame, tr)) {
+            g_overlay.frame = tr;                       // 旋转/尺寸变化跟随
         }
-        [w bringSubviewToFront:g_overlay];
+        [target bringSubviewToFront:g_overlay];
 
-        if (g_menuLayer && !g_menuLayer.superview) g_menuInstalled = 0;   // 宿主窗口没了就重挂
-        if (!g_menuInstalled) esp_install_menu(w);
+        if (g_menuLayer && !g_menuLayer.superview) g_menuInstalled = 0;   // 宿主没了就重挂
+        if (!g_menuInstalled) esp_install_menu(target);
 
         hung++;
+    }
+
+    // 菜单层跟随宿主尺寸（旋转后自动变横）
+    if (g_menuLayer && g_menuLayer.superview) {
+        CGRect mr = g_menuLayer.superview.bounds;
+        if (mr.size.width >= 2 && !CGRectEqualToRect(g_menuLayer.frame, mr))
+            g_menuLayer.frame = mr;
+        esp_relayout();
     }
 
     if (hung && !g_proofShown) {
