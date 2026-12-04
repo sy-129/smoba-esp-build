@@ -248,6 +248,10 @@ static void sample_expire(void) {
 // 10Hz 采样线程
 static void *sample_thread(void *arg) {
     (void)arg;
+    if (fn_il2cpp_domain_get && fn_il2cpp_thread_attach) {
+        Il2CppDomain *d = fn_il2cpp_domain_get();
+        if (d) fn_il2cpp_thread_attach(d);     // 采样线程独立 attach
+    }
     while (1) {
         if (g_ready) {
             Il2CppObject *cam = invoke0(g_miGetMain, NULL);
@@ -455,16 +459,23 @@ static void esp_boot_poll(void) {
         return;
     }
     if (il2cpp_api_init()) {              // 主线程内调用 → 与 dlopen 串行
-        g_boot_stage = 2;
+        // 光能 dlsym 到符号 ≠ il2cpp 运行时已就绪：
+        // domain 还是 NULL 就贸然调用 il2cpp_* 会崩在 UnityFramework 内部
         Il2CppDomain *dom = fn_il2cpp_domain_get();
-        if (dom) fn_il2cpp_thread_attach(dom);
-        esp_resolve();
-        esp_attach_window();
-        g_ready = 1;
-        pthread_t th;
-        pthread_create(&th, NULL, sample_thread, NULL);
-        printf("[esp] 运行中：采样 %dHz / 绘制 %dHz\n", ESP_SAMPLE_HZ, ESP_DRAW_FPS);
-        return;
+        if (dom) {
+            esp_resolve();
+            if (g_clsCamera && g_miW2S) {          // 类和方法都拿到才算真就绪
+                g_boot_stage = 2;
+                fn_il2cpp_thread_attach(dom);      // 主线程 attach
+                esp_attach_window();
+                g_ready = 1;
+                pthread_t th;
+                pthread_create(&th, NULL, sample_thread, NULL);
+                printf("[esp] 运行中：采样 %dHz / 绘制 %dHz\n", ESP_SAMPLE_HZ, ESP_DRAW_FPS);
+                return;
+            }
+        }
+        printf("[esp] 符号已导出但运行时未就绪（domain=%p cam=%p），继续等\n", dom, g_clsCamera);
     }
     static int tries = 0;
     if (++tries < 240) {                  // 最多等 60 秒，间隔 250ms
