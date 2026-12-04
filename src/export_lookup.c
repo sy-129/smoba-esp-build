@@ -14,6 +14,7 @@
 #include <mach-o/dyld.h>
 #include <stdint.h>
 #include <string.h>
+#include <mach/mach.h
 
 static const uint8_t *g_trie;
 static size_t         g_trieLen;
@@ -30,6 +31,30 @@ static uint64_t read_uleb(const uint8_t **p, const uint8_t *end) {
         if (shift > 63) break;
     }
     return v;
+}
+
+
+// v24：动内存之前先问内核这段区间在不在、可不可读。
+// SIGBUS 就是这么来的：导出表指针落进了未映射的页（unused __TEXT 空洞）。
+static int range_readable(uintptr_t start, size_t len) {
+    if (!len) return 0;
+    uintptr_t want = start + len;
+    if (want < start) return 0;
+    vm_address_t addr = (vm_address_t)start;
+    while (addr < want) {
+        vm_size_t sz = 0;
+        vm_region_basic_info_data_64_t bi;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(mach_task_self(), &addr, &sz,
+                                        VM_REGION_BASIC_INFO_64,
+                                        (vm_region_info_t)&bi, &cnt, &obj);
+        if (kr != KERN_SUCCESS || sz == 0) return 0;
+        if (!(bi.protection & VM_PROT_READ)) return 0;
+        if (addr + sz <= addr) return 0;
+        addr += sz;
+    }
+    return 1;
 }
 
 static int g_steps;
@@ -96,6 +121,7 @@ void *esp_find_export(const char *imageSubstr, const char *symbol) {
             // 系统库全在 dyld shared cache 里，那些镜像的 __LINKEDIT 是 cache 内偏移，
             // 用 vmaddr - fileoff 换算会指到未映射内存 —— 直接 SIGSEGV。
             if (!strstr(nm, "/Bundle/Application/")) continue;
+            if (!strstr(nm, "UnityFramework") && !strstr(nm, "smoba")) continue;
         }
 
         const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
@@ -127,7 +153,9 @@ void *esp_find_export(const char *imageSubstr, const char *symbol) {
         if (!haveSeg || !haveExp || expSize < 2) continue;
 
         uintptr_t base = (uintptr_t)mh + (uintptr_t)slide;
-        g_trie = (const uint8_t *)(base + (uintptr_t)segVm - (uintptr_t)segOff) + expOff;
+        const uint8_t *cand = (const uint8_t *)(base + (uintptr_t)segVm - (uintptr_t)segOff) + expOff;
+        if (!range_readable((uintptr_t)cand, expSize)) continue;   // 未映射/不可读就跳过，绝不硬读
+        g_trie = cand;
         g_trieLen = expSize;
         g_imgBase = base;
 
