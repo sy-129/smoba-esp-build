@@ -32,8 +32,12 @@ const char*     (*fn_il2cpp_class_get_name)(Il2CppClass*) = NULL;
 // 先从 UnityFramework 的导出表里取；取不到再扫全部镜像。
 // 全程不调 dlsym / dlopen —— 这是 v3 崩在 ExportsTrie 的根因。
 static void *bind_sym(const char *name) {
-    void *p = esp_find_export("UnityFramework", name);
-    if (!p) p = esp_find_export(NULL, name);
+    // Mach-O 里 C 函数的导出名带下划线：_il2cpp_domain_get
+    char u[256];
+    snprintf(u, sizeof(u), "_%s", name);
+    void *p = esp_find_export("UnityFramework", u);
+    if (!p) p = esp_find_export(NULL, u);
+    if (!p) p = esp_find_export("UnityFramework", name);   // 万一哪天符号不带前缀
     return p;
 }
 

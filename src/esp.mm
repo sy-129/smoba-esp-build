@@ -35,7 +35,7 @@ extern void anti_detect_install(void);
 #define ESP_MAX_POINTS    420        // 世界坐标点上限
 #define ESP_MAX_BOXES     64
 #define ESP_MAX_ARROWS    48
-#define ESP_BUILD         "v21-noad"
+#define ESP_BUILD         "v22-fix"
 #define ESP_NO_UI         1          // 1 = 不建球/面板，屏幕上零界面、零遮挡、零吞触摸
 #define ESP_NO_PARSE      0          // 0 = 正常解析
 #define ESP_NO_ANTIDETECT 1          // 1 = 不装 anti_detect（它给 access/sysctl 挂钩，正撞资源导出）

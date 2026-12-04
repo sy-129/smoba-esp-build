@@ -32,15 +32,20 @@ static uint64_t read_uleb(const uint8_t **p, const uint8_t *end) {
     return v;
 }
 
+static int g_steps;
+
 static void *trie_walk(uint32_t nodeOff, char *acc, size_t accLen,
-                       const char *target, size_t targetLen) {
-    if (nodeOff > g_trieLen) return NULL;
+                       const char *target, size_t targetLen, int depth) {
+    // 三道刹车：深度、步数、偏移。任何一道触发就放弃这个分支，
+    // 绝不再出现「递归一路沉到栈保护页」那种崩溃。
+    if (depth > 128) return NULL;
+    if (++g_steps > 400000) return NULL;
+    if (nodeOff >= g_trieLen) return NULL;
+
     const uint8_t *p = g_trie + nodeOff;
     const uint8_t *end = g_trie + g_trieLen;
-    if (p >= end) return NULL;
 
     uint64_t termSize = read_uleb(&p, end);
-    // 用可用长度比较，绝不让指针运算溢出
     if (termSize > (uint64_t)(end - p)) return NULL;
     const uint8_t *termEnd = p + termSize;
 
@@ -62,15 +67,18 @@ static void *trie_walk(uint32_t nodeOff, char *acc, size_t accLen,
         size_t nl = 0;
         while (p < end && *p != 0 && accLen + nl < 4090) { acc[accLen + nl] = (char)*p; p++; nl++; }
         if (p >= end) return NULL;
-        p++;                              // 跳过结尾 0
-        acc[accLen + nl] = 0;
+        p++;                                  // 跳过结尾 0
         uint64_t child = read_uleb(&p, end);
 
-        size_t cmpLen = (accLen + nl < targetLen) ? accLen + nl : targetLen;
-        if (cmpLen == 0 || memcmp(acc, target, cmpLen) == 0) {
-            void *r = trie_walk((uint32_t)child, acc, accLen + nl, target, targetLen);
-            if (r) return r;
-        }
+        size_t newLen = accLen + nl;
+        // 精确前缀剪枝：累积名必须是被查名字的前缀，一旦长过目标就整支放弃。
+        // 老代码只比较 min(长度)，累积名越过目标后仍然往下走，遇到畸形 trie 就无限下沉。
+        if (newLen > targetLen) continue;
+        acc[newLen] = 0;
+        if (newLen && memcmp(acc, target, newLen) != 0) continue;
+
+        void *r = trie_walk((uint32_t)child, acc, newLen, target, targetLen, depth + 1);
+        if (r) return r;
     }
     return NULL;
 }
@@ -125,7 +133,8 @@ void *esp_find_export(const char *imageSubstr, const char *symbol) {
 
         char acc[4096];
         memset(acc, 0, sizeof(acc));
-        void *r = trie_walk(0, acc, 0, symbol, strlen(symbol));
+        g_steps = 0;
+        void *r = trie_walk(0, acc, 0, symbol, strlen(symbol), 0);
         if (r) return r;
     }
     return NULL;
