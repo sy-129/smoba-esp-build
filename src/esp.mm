@@ -568,7 +568,7 @@ static void *sample_thread(void *arg) {
 @end
 
 static UIWindowScene *esp_active_scene(void) {
-    id app = UIApplication.sharedApplication;
+    UIApplication *app = UIApplication.sharedApplication;
     for (UIScene *sc in app.connectedScenes) {
         if (![sc isKindOfClass:[UIWindowScene class]]) continue;
         return (UIWindowScene *)sc;
