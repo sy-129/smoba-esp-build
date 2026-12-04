@@ -20,7 +20,7 @@ typedef struct { float x, y; } Il2CppVector2;
 typedef struct { float m[16]; } Il2CppMatrix4x4;   // 列主序
 
 extern Il2CppDomain*   (*fn_il2cpp_domain_get)(void);
-extern Il2CppAssembly* (*fn_il2cpp_domain_get_assemblies)(const Il2CppDomain*, size_t*);
+extern Il2CppAssembly** (*fn_il2cpp_domain_get_assemblies)(const Il2CppDomain*, size_t*);
 extern Il2CppImage*    (*fn_il2cpp_assembly_get_image)(const Il2CppAssembly*);
 extern const char*     (*fn_il2cpp_image_get_name)(const Il2CppImage*);
 extern Il2CppClass*    (*fn_il2cpp_class_from_name)(const Il2CppImage*, const char* ns, const char* name);
