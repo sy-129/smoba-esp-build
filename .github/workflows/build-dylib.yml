@@ -31,6 +31,9 @@ jobs:
           set -e
           mkdir -p vendor
           git clone --depth 1 https://github.com/jmpews/Dobby.git /tmp/dobby
+          # Dobby 的 build_environment_check 与 CMake 4 不兼容，直接跳过
+          sed -i '' 's|include(cmake/build_environment_check.cmake)|# skipped for CMake 4|' /tmp/dobby/CMakeLists.txt
+          grep -n "skipped" /tmp/dobby/CMakeLists.txt || true
           cmake -S /tmp/dobby -B /tmp/dobby/build \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
@@ -38,7 +41,8 @@ jobs:
             -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
             -DCMAKE_BUILD_TYPE=Release \
             -DDOBBY_DEBUG=OFF \
-            -DDOBBY_GENERATE_SHARED=OFF
+            -DDOBBY_GENERATE_SHARED=OFF \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           cmake --build /tmp/dobby/build --target dobby_static -j"$(sysctl -n hw.ncpu)" || \
           cmake --build /tmp/dobby/build -j"$(sysctl -n hw.ncpu)"
           find /tmp/dobby/build -name 'libdobby*.a' -exec cp {} vendor/ \;
