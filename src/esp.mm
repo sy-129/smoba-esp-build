@@ -35,8 +35,9 @@ extern void anti_detect_install(void);
 #define ESP_MAX_POINTS    420        // 世界坐标点上限
 #define ESP_MAX_BOXES     64
 #define ESP_MAX_ARROWS    48
-#define ESP_BUILD         "v19-safe"
+#define ESP_BUILD         "v20-silent"
 #define ESP_NO_UI         1          // 1 = 不建球/面板，屏幕上零界面、零遮挡、零吞触摸
+#define ESP_NO_PARSE      1          // 1 = 不解析 il2cpp、不装 anti_detect（隔离用静默版）
 
 // ───────────── 状态 ─────────────
 typedef struct { Vec3 pos, vel; uint64_t t; int valid, used; } Track;
@@ -1054,6 +1055,9 @@ static void esp_pulse(int n) {
 }
 
 static void esp_try_parse(void) {
+#if ESP_NO_PARSE
+    return;                                   // 静默版：解析链整条不上电
+#endif
     if (g_ready || g_parseBusy) return;
 
     // 硬判据：屏幕上必须已经有 Unity 渲染视图。
@@ -1187,7 +1191,9 @@ __attribute__((constructor)) static void esp_init(void) {
     // ① 立刻开始全窗口挂载（不等任何条件）
     dispatch_async(dispatch_get_main_queue(), ^{ esp_attach_all(); });
 
+#if !ESP_NO_PARSE
     // ② 自动解析轮询（8 秒后起跑，之前 Unity 还没起来，白跑）
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ esp_auto_poll(); });
+#endif
 }
