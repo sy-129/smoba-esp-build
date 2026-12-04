@@ -754,6 +754,21 @@ static void esp_relayout(void) {
     }
 }
 
+// 把内部状态写到面板上，不用看日志
+static void esp_update_status(void) {
+    if (!g_statusLbl) return;
+    int pts = 0;
+    for (int i = 0; i < ESP_MAX_POINTS; i++) if (g_tr[i].used) pts++;
+
+    NSString *t;
+    if (!g_espEnabled)        t = @"状态：关闭";
+    else if (!g_ready)        t = unity_view_ready() ? @"状态：解析中…" : @"状态：Unity 未就绪";
+    else if (!g_camObj)       t = [NSString stringWithFormat:@"已解析 · 相机空 · 点%d", pts];
+    else                      t = [NSString stringWithFormat:@"已解析 · 点%d · VP%@", pts,
+                                   (g_offW2C != (size_t)-1) ? @"OK" : @"缺"];
+    g_statusLbl.text = t;
+}
+
 static NSArray<UIWindow *> *all_windows(void) {
     NSMutableArray *out = [NSMutableArray array];
     UIApplication *app = UIApplication.sharedApplication;
