@@ -12,6 +12,7 @@
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
 #include <pthread.h>
 #include <math.h>
 #include <string.h>
@@ -20,6 +21,8 @@
 #include <mach/mach_time.h>
 
 #include "il2cpp_api.h"
+
+extern void anti_detect_install(void);
 
 // ───────────────────────── 参数 ─────────────────────────
 #define ESP_SAMPLE_HZ      10        // 内存采样频率
@@ -448,13 +451,39 @@ static void esp_attach_window(void) {
 // 原因：smoba 在主线程 dlopen UnityFramework，若另一线程同时 dlsym，
 // dyld 的 ExportsTrie 还是半初始化状态 → 双线程同崩（实测 far=0x137）。
 
+#define ESP_BUILD "v4"
+
 static int g_boot_stage = 0;   // 0 未开始 / 1 等待 Unity / 2 已解析
 
+// Unity 的渲染视图出现 = il2cpp_init 早已完成，是唯一可靠的「真的可以调 il2cpp」信号
+static int unity_view_ready(void) {
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        UIView *v = w.rootViewController.view;
+        if (!v) v = w;
+        if (!v) continue;
+        if (strstr(class_getName(object_getClass(v)), "Unity")) return 1;
+        for (UIView *s in v.subviews)
+            if (strstr(class_getName(object_getClass(s)), "Unity")) return 1;
+        for (UIView *s in w.subviews)
+            if (strstr(class_getName(object_getClass(s)), "Unity")) return 1;
+    }
+    return 0;
+}
+
+static int g_boot_tries = 0;
+
 static void esp_boot_poll(void) {
+    g_boot_tries++;
     if (g_boot_stage == 0) {
-        // 先给 dlopen 留出窗口，再在主线程试解析
         g_boot_stage = 1;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ esp_boot_poll(); });
+        return;
+    }
+    // 硬 gate：Unity 渲染视图出现之前，一次 il2cpp API 都不调
+    // 兜底：120 次（约 30 秒）后无论如何放行一次
+    if (!unity_view_ready() && g_boot_tries < 120) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
                        dispatch_get_main_queue(), ^{ esp_boot_poll(); });
         return;
     }
@@ -466,6 +495,7 @@ static void esp_boot_poll(void) {
             esp_resolve();
             if (g_clsCamera && g_miW2S) {          // 类和方法都拿到才算真就绪
                 g_boot_stage = 2;
+                anti_detect_install();             // 反检测只在 Unity 就绪后装，避开 dyld 活跃期
                 fn_il2cpp_thread_attach(dom);      // 主线程 attach
                 esp_attach_window();
                 g_ready = 1;
@@ -478,11 +508,11 @@ static void esp_boot_poll(void) {
         printf("[esp] 符号已导出但运行时未就绪（domain=%p cam=%p），继续等\n", dom, g_clsCamera);
     }
     static int tries = 0;
-    if (++tries < 240) {                  // 最多等 60 秒，间隔 250ms
+    if (++tries < 480) {                  // 最多等 120 秒，间隔 250ms
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
                        dispatch_get_main_queue(), ^{ esp_boot_poll(); });
     } else {
-        printf("[esp] UnityFramework 60 秒内未就绪，停用\n");
+        printf("[esp] UnityFramework 120 秒内未就绪，停用\n");
     }
 }
 
@@ -494,7 +524,7 @@ __attribute__((constructor)) static void esp_init(void) {
     }
     setenv("ESP_ACTIVE", "1", 1);
 
-    printf("[esp] 已注入 pid=%d（只读版，零 hook）\n", getpid());
+    printf("[esp] 已注入 pid=%d build=%s（只读版，零 hook）\n", getpid(), ESP_BUILD);
     // 从主线程起步：dlopen 也在主线程，天然串行，避开 dyld 竞争
     dispatch_async(dispatch_get_main_queue(), ^{ esp_boot_poll(); });
 }
