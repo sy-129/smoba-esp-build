@@ -15,6 +15,7 @@
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <objc/runtime.h>
 #include <pthread.h>
 #include <math.h>
@@ -33,7 +34,7 @@ extern void anti_detect_install(void);
 #define ESP_MAX_POINTS    420        // 世界坐标点上限
 #define ESP_MAX_BOXES     64
 #define ESP_MAX_ARROWS    48
-#define ESP_BUILD         "v9-final"
+#define ESP_BUILD         "v10-proof"
 
 // ───────────── 状态 ─────────────
 typedef struct { Vec3 pos, vel; uint64_t t; int valid, used; } Track;
@@ -673,6 +674,52 @@ static void esp_install_menu(UIWindow *host) {
     printf("[esp] 菜单已挂到游戏窗口（%s）\n", class_getName(object_getClass(host)));
 }
 
+// ───────────── 自证：库到底加载了没有 ─────────────
+static UIWindow *g_proofWin = nil;
+
+static void esp_vibrate(void) {
+    AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ AudioServicesPlaySystemSound(kSystemSoundID_Vibrate); });
+}
+
+static void esp_show_proof_alert(void) {
+    UIWindow *w = host_window();
+    UIViewController *root = w.rootViewController;
+    if (!root) { printf("[esp] 自证失败：拿不到 rootViewController\n"); return; }
+    if (root.presentedViewController) return;
+
+    NSString *msg = [NSString stringWithFormat:
+        @"库已加载\nbuild=%s\n\n看得到这个弹窗 = dylib 注入成功\n看不到 = 签名没过，库被跳过了", ESP_BUILD];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"ESP"
+                                                              message:msg
+                                                       preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
+    [root presentViewController:ac animated:YES completion:nil];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [ac dismissViewControllerAnimated:YES completion:nil];
+    });
+    printf("[esp] 自证弹窗已弹出\n");
+}
+
+// 屏幕上钉一个红块，只要库加载就一定看得到（连 window 尺寸都不依赖）
+static void esp_show_proof_block(void) {
+    UIWindow *w = host_window();
+    if (!w) return;
+    CGRect r = w.bounds;
+    if (r.size.width < 2) r = UIScreen.mainScreen.bounds;
+    UIView *blk = [[UIView alloc] initWithFrame:CGRectMake(16, 16, 64, 64)];
+    blk.backgroundColor = [UIColor colorWithRed:1 green:0.1 blue:0.1 alpha:0.95];
+    blk.layer.cornerRadius = 8;
+    blk.userInteractionEnabled = NO;
+    blk.tag = 0xE5B10C;
+    [w addSubview:blk];
+    [w bringSubviewToFront:blk];
+    printf("[esp] 红块已钉在 (16,16) 尺寸 64x64 window=%.0fx%.0f\n",
+           r.size.width, r.size.height);
+}
+
 static EspOverlay *g_overlay = nil;
 static int g_attachTries = 0;
 
@@ -783,6 +830,17 @@ __attribute__((constructor)) static void esp_init(void) {
     if (getenv("ESP_ACTIVE")) { printf("[esp] 重复注入，本副本停用\n"); return; }
     setenv("ESP_ACTIVE", "1", 1);
     printf("[esp] 已注入 pid=%d build=%s\n", getpid(), ESP_BUILD);
+
+    // ① 自证三连：振动（最朴素，闭眼也能感知）→ 红块 → 弹窗
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        esp_vibrate();
+        esp_show_proof_block();
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        esp_show_proof_alert();
+    });
 
     // 视图与 il2cpp 解耦：1 秒后就开始找游戏窗口挂视图
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
