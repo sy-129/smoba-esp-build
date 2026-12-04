@@ -5,7 +5,7 @@
 #include <stdio.h>
 
 Il2CppDomain*   (*fn_il2cpp_domain_get)(void) = NULL;
-Il2CppAssembly* (*fn_il2cpp_domain_get_assemblies)(const Il2CppDomain*, size_t*) = NULL;
+Il2CppAssembly** (*fn_il2cpp_domain_get_assemblies)(const Il2CppDomain*, size_t*) = NULL;
 Il2CppImage*    (*fn_il2cpp_assembly_get_image)(const Il2CppAssembly*) = NULL;
 const char*     (*fn_il2cpp_image_get_name)(const Il2CppImage*) = NULL;
 Il2CppClass*    (*fn_il2cpp_class_from_name)(const Il2CppImage*, const char*, const char*) = NULL;
