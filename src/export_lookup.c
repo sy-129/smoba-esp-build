@@ -14,7 +14,9 @@
 #include <mach-o/dyld.h>
 #include <stdint.h>
 #include <string.h>
-#include <mach/mach.h
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <mach/vm_region.h>
 
 static const uint8_t *g_trie;
 static size_t         g_trieLen;
