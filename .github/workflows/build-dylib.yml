@@ -26,6 +26,25 @@ jobs:
           cp /tmp/fh/fishhook-main/fishhook.c src/fishhook/
           cp /tmp/fh/fishhook-main/fishhook.h src/fishhook/
 
+      - name: 编 Dobby（arm64 静态库）
+        run: |
+          set -e
+          mkdir -p vendor
+          git clone --depth 1 https://github.com/jmpews/Dobby.git /tmp/dobby
+          cmake -S /tmp/dobby -B /tmp/dobby/build \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DDOBBY_DEBUG=OFF \
+            -DDOBBY_GENERATE_SHARED=OFF
+          cmake --build /tmp/dobby/build --target dobby_static -j"$(sysctl -n hw.ncpu)" || \
+          cmake --build /tmp/dobby/build -j"$(sysctl -n hw.ncpu)"
+          find /tmp/dobby/build -name 'libdobby*.a' -exec cp {} vendor/ \;
+          find /tmp/dobby -name 'dobby.h' -path '*include*' -exec cp {} vendor/ \;
+          ls -la vendor/
+
       - name: 编 esp.dylib
         run: |
           set -e
@@ -34,8 +53,9 @@ jobs:
           xcrun --sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=15.0 \
             -isysroot "$SDK" -dynamiclib -fobjc-arc -O2 \
             -install_name @executable_path/esp.dylib \
-            -I src -I src/fishhook \
+            -I src -I src/fishhook -I vendor \
             src/esp.mm src/il2cpp_api.mm src/anti_detect.c src/fishhook/fishhook.c \
+            $(ls vendor/libdobby*.a | head -1) \
             -framework Foundation -framework UIKit -framework QuartzCore \
             -framework CoreGraphics -framework Security \
             -o build/esp.dylib
