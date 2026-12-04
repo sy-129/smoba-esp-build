@@ -34,7 +34,7 @@ extern void anti_detect_install(void);
 #define ESP_MAX_POINTS    420        // 世界坐标点上限
 #define ESP_MAX_BOXES     64
 #define ESP_MAX_ARROWS    48
-#define ESP_BUILD         "v13-orient"
+#define ESP_BUILD         "v14-stable"
 
 // ───────────── 状态 ─────────────
 typedef struct { Vec3 pos, vel; uint64_t t; int valid, used; } Track;
@@ -577,6 +577,7 @@ static void esp_install_menu(UIView *host) {
     CGRect hr = host.bounds;
     if (hr.size.width < 2 || hr.size.height < 2) hr = UIScreen.mainScreen.bounds;
     EspHitView *layer = [[EspHitView alloc] initWithFrame:hr];
+    layer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     layer.backgroundColor = [UIColor clearColor];
     layer.userInteractionEnabled = YES;
     layer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -789,7 +790,12 @@ static void esp_attach_all(void) {
         }
         [target bringSubviewToFront:g_overlay];
 
-        if (g_menuLayer && !g_menuLayer.superview) g_menuInstalled = 0;   // 宿主没了就重挂
+        // 球的宿主判断：必须挂在"当前这个 target"上，且真的在窗口里
+        if (g_menuLayer && (g_menuLayer.superview != target || !g_menuLayer.window)) {
+            [g_menuLayer removeFromSuperview];
+            g_menuLayer = nil;
+            g_menuInstalled = 0;
+        }
         if (!g_menuInstalled) esp_install_menu(target);
 
         hung++;
@@ -829,6 +835,15 @@ static void esp_parse_retry(void) {
 
 static void esp_try_parse(void) {
     if (g_ready || g_parseBusy) return;
+
+    // 硬判据：屏幕上必须已经有 Unity 渲染视图。
+    // 下载资源界面是原生启动器，Unity 还没起来，这一层挡掉就不会崩。
+    if (!unity_view_ready()) {
+        printf("[esp] Unity 尚未渲染，暂不解析\n");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ if (g_espEnabled) esp_try_parse(); });
+        return;
+    }
     g_parseBusy = 1;
 
     if (!il2cpp_api_init()) { printf("[esp] 符号未导出，3 秒后重试\n"); esp_parse_retry(); return; }
@@ -853,7 +868,7 @@ static void esp_try_parse(void) {
 }
 
 // ───────────── 就绪门闸 ─────────────
-__attribute__((unused)) static int unity_view_ready(void) {
+static int unity_view_ready(void) {
     for (UIWindow *w in UIApplication.sharedApplication.windows) {
         UIView *v = w.rootViewController.view ? w.rootViewController.view : w;
         if (!v) continue;
