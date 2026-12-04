@@ -21,6 +21,10 @@ void*           (*fn_il2cpp_thread_detach)(void*) = NULL;
 size_t          (*fn_il2cpp_field_get_offset)(void*) = NULL;
 void*           (*fn_il2cpp_class_get_field_from_name)(Il2CppClass*, const char*) = NULL;
 Il2CppClass*    (*fn_il2cpp_class_get_parent)(Il2CppClass*) = NULL;
+Il2CppReflectionType* (*fn_il2cpp_class_get_type)(Il2CppClass*) = NULL;
+int32_t (*fn_il2cpp_array_length)(Il2CppArray*) = NULL;
+void (*fn_il2cpp_field_static_get_value)(void* field, void* value) = NULL;
+
 const char*     (*fn_il2cpp_class_get_name)(Il2CppClass*) = NULL;
 
 #define BIND(sym) do { \
@@ -30,6 +34,11 @@ const char*     (*fn_il2cpp_class_get_name)(Il2CppClass*) = NULL;
 
 int il2cpp_api_init(void) {
     int missing = 0; const char* miss = NULL;
+
+    // v5：枚举对象用，缺了不算致命
+    *(void**)&fn_il2cpp_class_get_type = dlsym(RTLD_DEFAULT, "il2cpp_class_get_type");
+    *(void**)&fn_il2cpp_array_length = dlsym(RTLD_DEFAULT, "il2cpp_array_length");
+    *(void**)&fn_il2cpp_field_static_get_value = dlsym(RTLD_DEFAULT, "il2cpp_field_static_get_value");
 
     BIND(il2cpp_domain_get);
     BIND(il2cpp_domain_get_assemblies);
@@ -48,6 +57,7 @@ int il2cpp_api_init(void) {
     BIND(il2cpp_class_get_field_from_name);
     BIND(il2cpp_class_get_parent);
     BIND(il2cpp_class_get_name);
+    // v5 追加
     // thread_detach 可缺，Unity 有的版本没导
     *(void**)&fn_il2cpp_thread_detach = dlsym(RTLD_DEFAULT, "il2cpp_thread_detach");
 
