@@ -155,7 +155,7 @@ static int camera_acquire(void) {
                 Il2CppObject *best = NULL, *any = NULL;
                 float bestDepth = -1.0e9f;
                 for (int32_t i = 0; i < n; i++) {
-                    Il2CppObject *c = items[i];
+                    Il2CppObject *c = (Il2CppObject *)items[i];
                     if (!c || !obj_alive(c)) continue;
                     if (!any) any = c;
                     if (g_miPixW) {
