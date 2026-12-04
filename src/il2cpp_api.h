@@ -50,7 +50,8 @@ void* il2cpp_method_pointer(MethodInfo* mi);
 
 // v5 追加：对象枚举相关
 typedef struct Il2CppArray Il2CppArray;
-extern Il2CppReflectionType* (*fn_il2cpp_class_get_type)(Il2CppClass*);
+extern const void*      (*fn_il2cpp_class_get_type)(Il2CppClass*);   // 元数据 Il2CppType*
+extern Il2CppObject*    (*fn_il2cpp_type_get_object)(const void*);   // 元数据 → System.Type 托管对象
 extern int32_t (*fn_il2cpp_array_length)(Il2CppArray*);
 extern void (*fn_il2cpp_field_static_get_value)(void* field, void* value);
 

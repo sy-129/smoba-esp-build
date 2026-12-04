@@ -35,7 +35,8 @@ extern void anti_detect_install(void);
 #define ESP_MAX_POINTS    420        // 世界坐标点上限
 #define ESP_MAX_BOXES     64
 #define ESP_MAX_ARROWS    48
-#define ESP_BUILD         "v16-auto"
+#define ESP_BUILD         "v17-clean"
+#define ESP_NO_UI         1          // 1 = 不建球/面板，屏幕上零界面、零遮挡、零吞触摸
 
 // ───────────── 状态 ─────────────
 typedef struct { Vec3 pos, vel; uint64_t t; int valid, used; } Track;
@@ -48,7 +49,15 @@ static void        *g_camObj = NULL;
 static MethodInfo  *g_miGetMain = NULL, *g_miW2S = NULL;
 static MethodInfo  *g_miGetTransform = NULL, *g_miGetPosition = NULL;
 static MethodInfo  *g_miFind = NULL;         // Object::FindObjectsOfType
+static MethodInfo  *g_miFindAll = NULL;      // Object::FindObjectsOfTypeAll（兜底）
 static Il2CppClass *g_tfClass = NULL;        // UnityEngine.Transform
+
+// v17：相机矩阵改走属性 getter（get_worldToCameraMatrix / get_projectionMatrix）
+static MethodInfo  *g_miW2CMat = NULL, *g_miProjMat = NULL;
+static MethodInfo  *g_miDepth = NULL, *g_miPixW = NULL, *g_miOrtho = NULL;
+static int          g_vpOk = 0;              // 上一次 camera_vp 是否真的拿到有效矩阵
+static int          g_vpGetter = 0;          // 1 = 属性 getter 拿到（最可靠）
+static int          g_firstDraw = 0;         // 首帧出框时振动一次
 
 static size_t g_offW2C = (size_t)-1, g_offProj = (size_t)-1;   // 相机矩阵字段
 static size_t g_offCachedPtr = (size_t)-1;                     // UnityEngine.Object.m_CachedPtr
@@ -56,7 +65,7 @@ static int    g_camFromFind = 0;                               // 相机来自�
 static int    g_autoEnabled = 0;                               // 已自动开过一次
 
 static volatile int g_ready = 0;
-static volatile int g_espEnabled = 0;        // 手动开关，默认关
+static volatile int g_espEnabled = ESP_NO_UI;  // 零界面版默认开，没有开关要按
 static volatile float g_alpha = 0.85f;
 static volatile float g_maxDist = 1500.0f;   // 只画这个距离内
 
@@ -103,52 +112,126 @@ static int project_vp(const Mat4 *VP, Vec3 w, CGPoint *out, CGSize px) {
     return 1;
 }
 
-// 相机获取：Camera.main 拿不到（对局里常见）就枚举全部 Camera
-static int camera_acquire(void) {
-    if (g_camObj && obj_alive(g_camObj)) return 1;
-    g_camObj = NULL;
+// 值类型（float）返回值：装箱对象 +16 取数据
+static int invoke_f32(MethodInfo *mi, void *self, float *out) {
+    if (!mi || !self) return 0;
+    Il2CppObject *exc = NULL;
+    Il2CppObject *r = fn_il2cpp_runtime_invoke(mi, self, NULL, &exc);
+    if (!r || exc) return 0;
+    *out = *(const float *)((uint8_t *)r + 16);
+    return 1;
+}
 
-    if (g_miGetMain) {
-        Il2CppObject *c = invoke0(g_miGetMain, NULL);
-        if (c && obj_alive(c)) { g_camObj = c; g_camFromFind = 0; return 1; }
+// v17：FindObjectsOfType(Type) 的入参是「System.Type 托管对象」，
+// 必须是 il2cpp_type_get_object(元数据类型) 的返回值。
+// v16 之前直接把元数据指针当托管对象传进去 → il2cpp 当成脏指针 → 返回 null → 永远「点 0」。
+static Il2CppObject *esp_type_obj(Il2CppClass *cls) {
+    if (!cls || !fn_il2cpp_class_get_type) return NULL;
+    const void *tp = fn_il2cpp_class_get_type(cls);
+    if (!tp) return NULL;
+    if (fn_il2cpp_type_get_object) {
+        Il2CppObject *o = fn_il2cpp_type_get_object(tp);
+        if (o) return o;
     }
-    if (g_miFind && g_clsCamera && fn_il2cpp_class_get_type && fn_il2cpp_array_length) {
-        Il2CppReflectionType *t = fn_il2cpp_class_get_type(g_clsCamera);
+    return (Il2CppObject *)tp;   // 极端兜底（老行为）
+}
+
+// 相机获取：先按 pixelWidth / depth 挑「真正在画场景」的相机，
+// Camera.main 拿不到或拿到 UI 相机都能兜住。
+static int camera_acquire(void) {
+    if (g_camObj && obj_alive(g_camObj) && g_vpOk) return 1;
+    g_camObj = NULL;
+    g_vpOk = 0;
+
+    if (g_miFind && g_clsCamera && fn_il2cpp_array_length) {
+        Il2CppObject *t = esp_type_obj(g_clsCamera);
         if (t) {
             void *args[1] = { t };
-            Il2CppObject *arr = fn_il2cpp_runtime_invoke(g_miFind, NULL, args, NULL);
-            int32_t n = arr ? fn_il2cpp_array_length((Il2CppArray *)arr) : 0;
-            if (n > 0 && n < 200) {
+            Il2CppObject *exc = NULL;
+            Il2CppObject *arr = fn_il2cpp_runtime_invoke(g_miFind, NULL, args, &exc);
+            int32_t n = (arr && !exc) ? fn_il2cpp_array_length((Il2CppArray *)arr) : 0;
+            if (n > 0 && n <= 256) {
                 void **items = (void **)((uint8_t *)arr + 32);
-                for (int32_t i = 0; i < n && i < 32; i++) {
-                    if (items[i] && obj_alive(items[i])) {
-                        g_camObj = items[i];
-                        g_camFromFind = 1;
-                        printf("[esp] 相机改由枚举取得（第 %d 个）\n", i);
-                        return 1;
+                Il2CppObject *best = NULL, *any = NULL;
+                float bestDepth = -1.0e9f;
+                for (int32_t i = 0; i < n; i++) {
+                    Il2CppObject *c = items[i];
+                    if (!c || !obj_alive(c)) continue;
+                    if (!any) any = c;
+                    if (g_miPixW) {
+                        float pw = 0;
+                        if (!invoke_f32(g_miPixW, c, &pw) || pw < 64.0f) continue;
                     }
+                    if (g_miOrtho) {
+                        float ortho = 0;
+                        if (invoke_f32(g_miOrtho, c, &ortho) && ortho > 0.5f) continue;  // 跳过 UI/正交相机
+                    }
+                    float depth = 0;
+                    if (!invoke_f32(g_miDepth, c, &depth)) depth = 0;
+                    if (depth > bestDepth) { bestDepth = depth; best = c; }
+                }
+                if (!best) best = any;              // 退一步：任意活着的
+                if (best) {
+                    g_camObj = best;
+                    g_camFromFind = 1;
+                    printf("[esp] 相机取自枚举（共 %d 个，选中 depth=%.1f）\n", n, bestDepth);
+                    return 1;
                 }
             }
         }
     }
+    if (g_miGetMain) {
+        Il2CppObject *c = invoke0(g_miGetMain, NULL);
+        if (c && obj_alive(c)) { g_camObj = c; g_camFromFind = 0; return 1; }
+    }
     return 0;
 }
 
+// 值类型返回值在 runtime_invoke 后是装箱对象，跳 16 字节才是数据
+static int mat4_invoke(MethodInfo *mi, void *self, Mat4 *out) {
+    if (!mi || !self) return 0;
+    Il2CppObject *exc = NULL;
+    Il2CppObject *r = fn_il2cpp_runtime_invoke(mi, self, NULL, &exc);
+    if (!r || exc) return 0;
+    memcpy(out->m, (uint8_t *)r + 16, 64);
+    return 1;
+}
+
 static int camera_vp(Mat4 *VP, Vec3 *camPos) {
+    g_vpOk = 0;
     if (!g_camObj || !obj_alive(g_camObj)) return 0;
-    if (g_offW2C == (size_t)-1 || g_offProj == (size_t)-1) return 0;
+
     Mat4 V, P;
-    memcpy(V.m, (uint8_t *)g_camObj + g_offW2C,  64);
-    memcpy(P.m, (uint8_t *)g_camObj + g_offProj, 64);
+    int okV = 0, okP = 0;
+
+    // ① 首选：属性 getter —— 引擎自己算的矩阵，不依赖任何私有字段名
+    if (g_miW2CMat) okV = mat4_invoke(g_miW2CMat, g_camObj, &V);
+    if (g_miProjMat) okP = mat4_invoke(g_miProjMat, g_camObj, &P);
+    if (okV && okP) g_vpGetter = 1;
+
+    // ② 兜底：直接读字段
+    if (!(okV && okP)) {
+        if (g_offW2C == (size_t)-1 || g_offProj == (size_t)-1) { g_vpGetter = 0; return 0; }
+        memcpy(V.m, (uint8_t *)g_camObj + g_offW2C,  64);
+        memcpy(P.m, (uint8_t *)g_camObj + g_offProj, 64);
+        g_vpGetter = 0;
+    }
+
     mat4_mul(&P, &V, VP);
-    if (VP->m[15] == 0 && VP->m[0] == 0) return 0;   // 明显无效
+
+    // 有效性：全零、恒等、NaN 一律判无效（否则画出来是一团乱线）
+    int nz = 0;
+    for (int i = 0; i < 16; i++) {
+        if (!(VP->m[i] == VP->m[i])) return 0;
+        if (VP->m[i] != 0.0f) nz++;
+    }
+    if (nz < 8) return 0;
+
     if (camPos) {
+        Il2CppObject *exc = NULL;
         if (g_miGetTransform && g_miGetPosition) {
-            Il2CppObject *tf = NULL;
-            Il2CppObject *exc = NULL;
-            tf = fn_il2cpp_runtime_invoke(g_miGetTransform, g_camObj, NULL, &exc);
+            Il2CppObject *tf = invoke0(g_miGetTransform, g_camObj);
             if (tf) {
-                exc = NULL;
                 void *args0[0] = {};
                 Il2CppObject *r = fn_il2cpp_runtime_invoke(g_miGetPosition, tf, args0, &exc);
                 if (r) {
@@ -158,6 +241,7 @@ static int camera_vp(Mat4 *VP, Vec3 *camPos) {
             }
         }
     }
+    g_vpOk = 1;
     return 1;
 }
 
@@ -263,11 +347,25 @@ static void esp_resolve(void) {
         g_miW2S     = fn_il2cpp_class_get_method_from_name(g_clsCamera, "WorldToScreenPoint", 1);
         if (!g_miW2S)
             g_miW2S = fn_il2cpp_class_get_method_from_name(g_clsCamera, "WorldToScreenPoint_Injected", 1);
+        // v17 关键：矩阵走属性 getter，拿不到才退回字段
+        g_miW2CMat  = fn_il2cpp_class_get_method_from_name(g_clsCamera, "get_worldToCameraMatrix", 0);
+        g_miProjMat = fn_il2cpp_class_get_method_from_name(g_clsCamera, "get_projectionMatrix", 0);
+        g_miDepth   = fn_il2cpp_class_get_method_from_name(g_clsCamera, "get_depth", 0);
+        g_miPixW    = fn_il2cpp_class_get_method_from_name(g_clsCamera, "get_pixelWidth", 0);
+        g_miOrtho   = fn_il2cpp_class_get_method_from_name(g_clsCamera, "get_orthographic", 0);
         g_offW2C = (size_t)-1;
         void *f1 = fn_il2cpp_class_get_field_from_name(g_clsCamera, "m_WorldToCameraMatrix");
         if (f1) g_offW2C = fn_il2cpp_field_get_offset(f1);
+        if (g_offW2C == (size_t)-1) {
+            f1 = fn_il2cpp_class_get_field_from_name(g_clsCamera, "worldToCameraMatrix");
+            if (f1) g_offW2C = fn_il2cpp_field_get_offset(f1);
+        }
         void *f2 = fn_il2cpp_class_get_field_from_name(g_clsCamera, "m_ProjectionMatrix");
         if (f2) g_offProj = fn_il2cpp_field_get_offset(f2);
+        if (g_offProj == (size_t)-1) {
+            f2 = fn_il2cpp_class_get_field_from_name(g_clsCamera, "projectionMatrix");
+            if (f2) g_offProj = fn_il2cpp_field_get_offset(f2);
+        }
     }
     if (g_clsComponent) {
         g_miGetTransform = fn_il2cpp_class_get_method_from_name(g_clsComponent, "get_transform", 0);
@@ -281,6 +379,7 @@ static void esp_resolve(void) {
         g_miFind = fn_il2cpp_class_get_method_from_name(objCls, "FindObjectsOfType", 1);
         if (!g_miFind)
             g_miFind = fn_il2cpp_class_get_method_from_name(objCls, "FindObjectsOfType", 2);
+        g_miFindAll = fn_il2cpp_class_get_method_from_name(objCls, "FindObjectsOfTypeAll", 1);
     }
     if (!g_tfClass) g_tfClass = g_clsTransform;
 
@@ -290,17 +389,32 @@ static void esp_resolve(void) {
 }
 
 // ───────────── 采样 ─────────────
+// 用正确的 System.Type 调 FindObjectsOfType；返回空就退回 FindObjectsOfTypeAll
+static Il2CppObject *find_objects(Il2CppClass *cls) {
+    if (!cls || !fn_il2cpp_array_length) return NULL;
+    Il2CppObject *typeObj = esp_type_obj(cls);
+    if (!typeObj) return NULL;
+    void *args[1] = { typeObj };
+
+    if (g_miFind) {
+        Il2CppObject *exc = NULL;
+        Il2CppObject *arr = fn_il2cpp_runtime_invoke(g_miFind, NULL, args, &exc);
+        if (arr && !exc && fn_il2cpp_array_length((Il2CppArray *)arr) > 0) return arr;
+    }
+    if (g_miFindAll) {
+        Il2CppObject *exc = NULL;
+        Il2CppObject *arr = fn_il2cpp_runtime_invoke(g_miFindAll, NULL, args, &exc);
+        if (arr && !exc && fn_il2cpp_array_length((Il2CppArray *)arr) > 0) return arr;
+    }
+    return NULL;
+}
+
 // 链路 A：Transform 全量枚举（不猜任何游戏类名）
 static int sample_transforms(int limit) {
     if (!g_miFind || !g_clsTransform || !g_miGetPosition) return 0;
-    if (!fn_il2cpp_class_get_type || !fn_il2cpp_array_length) return 0;
 
-    Il2CppReflectionType *t = fn_il2cpp_class_get_type(g_clsTransform);
-    if (!t) return 0;
-    void *args[1] = { t };
-    Il2CppObject *exc = NULL;
-    Il2CppObject *arr = fn_il2cpp_runtime_invoke(g_miFind, NULL, args, &exc);
-    if (!arr || exc) return 0;
+    Il2CppObject *arr = find_objects(g_clsTransform);
+    if (!arr) return 0;
 
     int32_t n = fn_il2cpp_array_length((Il2CppArray *)arr);
     if (n <= 0) return 0;
@@ -321,29 +435,33 @@ static int sample_transforms(int limit) {
     return got;
 }
 
-// 链路 C：Actor 组件枚举（候选类命中时更精确）
+// 链路 C：Actor 组件枚举（右一个类命中就够，值随便挑）
 static const struct { const char *ns, *cls; } kActorCls[] = {
-    { "Assets.Scripts.GameLogic",  "ActorComponent"                 },
-    { "Assets.Scripts.GameLogic",  "ActorSkinComponent"             },
-    { "Assets.Scripts.GameSystem", "CActorDisplayPartController"    },
-    { "Assets.Scripts.GameLogic",  "ActorScaleComponent"            },
+    { "Assets.Scripts.GameLogic",   "ActorComponent"              },   // 英雄/小兵/野怪/塔的统一组件
+    { "Assets.Scripts.GameLogic",   "ActorLinker"                 },
+    { "Assets.Scripts.GameLogic",   "CActorInfo"                  },
+    { "Assets.Scripts.GameLogic",   "CLogicActorInfo"             },
+    { "Assets.Scripts.GameLogic",   "ActorSkinComponent"          },
+    { "Assets.Scripts.GameSystem",  "CActorDisplayPartController" },
+    { "Assets.Scripts.GameLogic",   "ActorScaleComponent"         },
     { NULL, NULL }
 };
 
 static Il2CppClass *g_actorCls = NULL;
+static int g_actorCount = 0;
 
 static int sample_actors(void) {
-    if (g_actorCls && g_miFind && g_miGetTransform && g_miGetPosition) {
-        Il2CppReflectionType *t = fn_il2cpp_class_get_type(g_actorCls);
-        if (!t) return 0;
-        void *args[1] = { t };
-        Il2CppObject *arr = fn_il2cpp_runtime_invoke(g_miFind, NULL, args, NULL);
+    // 已经锁定类：直接用
+    if (g_actorCls) {
+        Il2CppObject *arr = find_objects(g_actorCls);
         if (!arr) return 0;
         int32_t n = fn_il2cpp_array_length((Il2CppArray *)arr);
+        g_actorCount = n;
         if (n <= 0) return 0;
         void **items = (void **)((uint8_t *)arr + 32);
+        int got = 0;
         pthread_mutex_lock(&g_lock);
-        for (int32_t i = 0; i < n && i < 400; i++) {
+        for (int32_t i = 0; i < n && i < 200; i++) {
             void *o = items[i];
             if (!o) continue;
             Il2CppObject *tf = invoke0(g_miGetTransform, o);
@@ -351,24 +469,24 @@ static int sample_actors(void) {
             Vec3 p;
             if (!invoke_vec3(g_miGetPosition, tf, &p)) continue;
             track_push(p);
+            got++;
         }
         pthread_mutex_unlock(&g_lock);
-        return n;
+        return got;
     }
+
+    // 未锁定：逐个候选类试，第一个出数的就定下来
     for (int i = 0; kActorCls[i].cls; i++) {
         Il2CppClass *c = il2cpp_find_class(kActorCls[i].ns, kActorCls[i].cls);
         if (!c) continue;
-        Il2CppReflectionType *t = fn_il2cpp_class_get_type(c);
-        if (!t) continue;
-        void *args[1] = { t };
-        Il2CppObject *arr = fn_il2cpp_runtime_invoke(g_miFind, NULL, args, NULL);
+        Il2CppObject *arr = find_objects(c);
         if (!arr) continue;
         int32_t n = fn_il2cpp_array_length((Il2CppArray *)arr);
-        if (n > 0) {
-            g_actorCls = c;
-            printf("[esp] Actor 枚举命中 %s.%s → %d 个\n", kActorCls[i].ns, kActorCls[i].cls, n);
-            return sample_actors();
-        }
+        if (n <= 0) continue;
+        g_actorCls = c;
+        g_actorCount = n;
+        printf("[esp] Actor 枚举命中 %s.%s → %d 个\n", kActorCls[i].ns, kActorCls[i].cls, n);
+        return sample_actors();
     }
     return 0;
 }
@@ -386,8 +504,14 @@ static void *sample_thread(void *arg) {
             track_expire();
             pthread_mutex_unlock(&g_lock);
 
-            if (tick % 3 == 0) sample_actors();          // 3.3Hz 精确一路
-            if (tick % 2 == 0) sample_transforms(3000);  // 5Hz 全量一路
+            // 一旦 Actor 组件那条路命中，就只用它 —— Transform 全量会把上千个
+            // 骨骼/特效点灌进来，把真正的单位淹掉（这也是「框一堆乱飘」的根源）
+            if (g_actorCls) {
+                if (tick % 2 == 0) sample_actors();      // 5Hz 精确一路
+            } else {
+                if (tick % 3 == 0) sample_actors();      // 3.3Hz 试候选类
+                if (tick % 2 == 0) sample_transforms(3000);   // 5Hz 兜底一路
+            }
             tick++;
         }
         usleep(1000 * 1000 / ESP_SAMPLE_HZ);
@@ -546,6 +670,16 @@ static UIWindow *host_window(void) {
     }
     for (int i = boxIdx; i < (int)_boxLayers.count; i++) _boxLayers[i].hidden = YES;
     for (int i = arrowIdx; i < (int)_arrowLayers.count; i++) _arrowLayers[i].hidden = YES;
+
+    if ((boxIdx > 0 || arrowIdx > 0) && !g_firstDraw) {
+        g_firstDraw = 1;
+        printf("[esp] 首帧出框 box=%d arrow=%d vp=%d\n", boxIdx, arrowIdx, g_vpOk);
+        if (@available(iOS 10.0, *)) {
+            UIImpactFeedbackGenerator *h = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleHeavy];
+            [h prepare]; [h impactOccurred];
+        }
+        AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
+    }
 
     (void)cam2; (void)tsnap;
 }
@@ -868,7 +1002,9 @@ static void esp_attach_all(void) {
             g_menuLayer = nil;
             g_menuInstalled = 0;
         }
+#if !ESP_NO_UI
         if (!g_menuInstalled) esp_install_menu(target);
+#endif
 
         hung++;
     }
@@ -1015,6 +1151,16 @@ __attribute__((unused)) static void esp_boot_poll(void) {
         printf("[esp] 120 秒未等到 il2cpp\n");
 }
 
+// 零界面版：没人按开关，所以自己每 1 秒看一次「能不能解析了」。
+// 判据永远是 unity_view_ready()（镜像已加载 + 加载满 12 秒 / 或屏幕上有 Unity 视图），
+// 满足就解析，解析成功即停。
+static void esp_auto_poll(void) {
+    if (g_ready) return;
+    if (unity_view_ready()) esp_try_parse();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ esp_auto_poll(); });
+}
+
 __attribute__((constructor)) static void esp_init(void) {
     if (getenv("ESP_ACTIVE")) { printf("[esp] 重复注入，本副本停用\n"); return; }
     setenv("ESP_ACTIVE", "1", 1);
@@ -1024,7 +1170,7 @@ __attribute__((constructor)) static void esp_init(void) {
     // ① 立刻开始全窗口挂载（不等任何条件）
     dispatch_async(dispatch_get_main_queue(), ^{ esp_attach_all(); });
 
-    // ② 兜底：45 秒后如果开关还被打开却没解析过，就自动试一次
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ if (g_espEnabled) esp_try_parse(); });
+    // ② 自动解析轮询（8 秒后起跑，之前 Unity 还没起来，白跑）
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ esp_auto_poll(); });
 }
