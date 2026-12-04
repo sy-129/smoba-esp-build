@@ -33,7 +33,7 @@ extern void anti_detect_install(void);
 #define ESP_MAX_POINTS    420        // 世界坐标点上限
 #define ESP_MAX_BOXES     64
 #define ESP_MAX_ARROWS    48
-#define ESP_BUILD         "v8-final"
+#define ESP_BUILD         "v9-final"
 
 // ───────────── 状态 ─────────────
 typedef struct { Vec3 pos, vel; uint64_t t; int valid, used; } Track;
@@ -344,17 +344,19 @@ static void *sample_thread(void *arg) {
 }
 
 // ───────────── 视图：直接挂进游戏 keyWindow ─────────────
-static UIView *host_view(void) {
+// 返回 UIWindow 本体（不用 rootViewController.view：启动早期它的 bounds 还是 0x0，
+// 挂上去等于挂了一块零尺寸的透明布，这就是"球看不见"的真因）
+static UIWindow *host_window(void) {
     UIApplication *app = UIApplication.sharedApplication;
     for (UIScene *sc in app.connectedScenes) {
         if (![sc isKindOfClass:[UIWindowScene class]]) continue;
         for (UIWindow *w in ((UIWindowScene *)sc).windows)
-            if (w.isKeyWindow) return w.rootViewController.view ? w.rootViewController.view : w;
+            if (w.isKeyWindow && w.bounds.size.width > 1) return w;
     }
     for (UIWindow *w in app.windows)
-        if (w.isKeyWindow) return w.rootViewController.view ? w.rootViewController.view : w;
+        if (w.isKeyWindow && w.bounds.size.width > 1) return w;
     for (UIWindow *w in app.windows)
-        return w.rootViewController.view ? w.rootViewController.view : w;
+        if (w.bounds.size.width > 1) return w;
     return nil;
 }
 
@@ -561,22 +563,24 @@ static UILabel *mkLabel(NSString *text, CGFloat size, UIColor *c) {
 
 static int g_menuInstalled = 0;
 
-static void esp_install_menu(UIView *host) {
+static void esp_install_menu(UIWindow *host) {
     if (g_menuInstalled || !host) return;
     g_menuInstalled = 1;
     g_menuHost = host;
 
-    EspHitView *layer = [[EspHitView alloc] initWithFrame:host.bounds];
+    CGRect hr = host.bounds;
+    if (hr.size.width < 2 || hr.size.height < 2) hr = UIScreen.mainScreen.bounds;
+    EspHitView *layer = [[EspHitView alloc] initWithFrame:hr];
     layer.backgroundColor = [UIColor clearColor];
     layer.userInteractionEnabled = YES;
     layer.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [host addSubview:layer];
 
-    CGRect b = host.bounds;
-    UIView *ball = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 48, 48)];
-    ball.center = CGPointMake(b.size.width / 2, b.size.height / 2);   // 首帧居中，一定看得见
+    CGRect b = hr;
+    UIView *ball = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 56, 56)];
+    ball.center = CGPointMake(b.size.width / 2, b.size.height / 2);   // 首帧正中央
     ball.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.6];
-    ball.layer.cornerRadius = 24;
+    ball.layer.cornerRadius = 28;
     ball.layer.borderWidth = 1.5;
     ball.layer.borderColor = [UIColor colorWithRed:0.2 green:0.9 blue:1 alpha:0.95].CGColor;
     UILabel *bt = mkLabel(@"透", 16, [UIColor colorWithRed:0.2 green:0.9 blue:1 alpha:1]);
@@ -662,7 +666,9 @@ static void esp_install_menu(UIView *host) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         panel.hidden = YES;
-        ball.center = CGPointMake(host.bounds.size.width - 34, host.bounds.size.height * 0.35);
+        CGSize s2 = host.bounds.size;
+        if (s2.width < 2) s2 = UIScreen.mainScreen.bounds.size;
+        ball.center = CGPointMake(s2.width - 40, s2.height * 0.35);
     });
     printf("[esp] 菜单已挂到游戏窗口（%s）\n", class_getName(object_getClass(host)));
 }
@@ -670,24 +676,50 @@ static void esp_install_menu(UIView *host) {
 static EspOverlay *g_overlay = nil;
 static int g_attachTries = 0;
 
+static void esp_fix_frames(void) {
+    UIWindow *host = host_window();
+    if (!host) return;
+    CGRect r = host.bounds;
+    if (r.size.width < 2 || r.size.height < 2) r = UIScreen.mainScreen.bounds;   // 兜底
+    if (g_overlay && g_overlay.superview) {
+        if (!CGRectEqualToRect(g_overlay.frame, r)) g_overlay.frame = r;
+    }
+    if (g_menuHost) {
+        if (!CGRectEqualToRect(g_menuHost.frame, r)) g_menuHost.frame = r;
+    }
+}
+
 static void esp_attach_view_retry(void) {
-    if (g_overlay && g_overlay.superview) return;
-    UIView *host = host_view();
+    if (g_overlay && g_overlay.superview) { esp_fix_frames(); return; }
+
+    UIWindow *host = host_window();
     if (!host) {
-        if (++g_attachTries < 120)
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)),
+        if (++g_attachTries < 600)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{ esp_attach_view_retry(); });
-        else printf("[esp] 120 次仍未拿到游戏窗口\n");
         return;
     }
+
+    CGRect r = host.bounds;
+    if (r.size.width < 2 || r.size.height < 2) r = UIScreen.mainScreen.bounds;
+
     if (!g_overlay) {
-        g_overlay = [[EspOverlay alloc] initWithFrame:host.bounds];
+        g_overlay = [[EspOverlay alloc] initWithFrame:r];
         g_overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    } else {
+        g_overlay.frame = r;
     }
-    [host addSubview:g_overlay];
+    [host addSubview:g_overlay];          // 挂在 window 本体，必然在游戏画面之上
+    [host bringSubviewToFront:g_overlay];
+
     esp_install_menu(host);
-    printf("[esp] 视图已挂 %s bounds=%.0fx%.0f\n",
-           class_getName(object_getClass(host)), host.bounds.size.width, host.bounds.size.height);
+    printf("[esp] 视图已挂 window=%.0fx%.0f overlay=%.0fx%.0f\n",
+           host.bounds.size.width, host.bounds.size.height,
+           g_overlay.frame.size.width, g_overlay.frame.size.height);
+
+    // 布局稳定后再校正一次（旋转/尺寸变化都能跟上）
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ esp_fix_frames(); });
 }
 
 // ───────────── 就绪门闸 ─────────────
