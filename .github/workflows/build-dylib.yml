@@ -33,6 +33,7 @@ jobs:
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           xcrun --sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=15.0 \
             -isysroot "$SDK" -dynamiclib -fobjc-arc -O2 \
+            -install_name @executable_path/esp.dylib \
             -I src -I src/fishhook \
             src/esp.mm src/il2cpp_api.mm src/anti_detect.c src/fishhook/fishhook.c \
             -framework Foundation -framework UIKit -framework QuartzCore \
