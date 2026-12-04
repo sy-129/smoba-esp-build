@@ -34,7 +34,7 @@ extern void anti_detect_install(void);
 #define ESP_MAX_POINTS    420        // 世界坐标点上限
 #define ESP_MAX_BOXES     64
 #define ESP_MAX_ARROWS    48
-#define ESP_BUILD         "v10-proof"
+#define ESP_BUILD         "v11-allwin"
 
 // ───────────── 状态 ─────────────
 typedef struct { Vec3 pos, vel; uint64_t t; int valid, used; } Track;
@@ -722,51 +722,67 @@ static void esp_show_proof_block(void) {
 
 static EspOverlay *g_overlay = nil;
 static int g_attachTries = 0;
+static BOOL g_proofShown = NO;
 
-static void esp_fix_frames(void) {
-    UIWindow *host = host_window();
-    if (!host) return;
-    CGRect r = host.bounds;
-    if (r.size.width < 2 || r.size.height < 2) r = UIScreen.mainScreen.bounds;   // 兜底
-    if (g_overlay && g_overlay.superview) {
-        if (!CGRectEqualToRect(g_overlay.frame, r)) g_overlay.frame = r;
+static NSArray<UIWindow *> *all_windows(void) {
+    NSMutableArray *out = [NSMutableArray array];
+    UIApplication *app = UIApplication.sharedApplication;
+    for (UIScene *sc in app.connectedScenes) {
+        if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)sc).windows)
+            if (![out containsObject:w]) [out addObject:w];
     }
-    if (g_menuHost) {
-        if (!CGRectEqualToRect(g_menuHost.frame, r)) g_menuHost.frame = r;
-    }
+    for (UIWindow *w in app.windows)
+        if (![out containsObject:w]) [out addObject:w];
+    return out;
 }
 
-static void esp_attach_view_retry(void) {
-    if (g_overlay && g_overlay.superview) { esp_fix_frames(); return; }
+// 不挑窗口、不判断类型、不限次数：每一个可见窗口都挂一份
+static void esp_attach_all(void) {
+    g_attachTries++;
+    NSArray<UIWindow *> *wins = all_windows();
+    int hung = 0;
 
-    UIWindow *host = host_window();
-    if (!host) {
-        if (++g_attachTries < 600)
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ esp_attach_view_retry(); });
-        return;
+    for (UIWindow *w in wins) {
+        CGRect r = w.bounds;
+        if (r.size.width < 2 || r.size.height < 2) r = UIScreen.mainScreen.bounds;
+        if (r.size.width < 2) continue;
+
+        if (!g_overlay) {
+            g_overlay = [[EspOverlay alloc] initWithFrame:r];
+            g_overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        }
+        if (g_overlay.superview != w) {
+            [g_overlay removeFromSuperview];
+            g_overlay.frame = r;
+            [w addSubview:g_overlay];
+        }
+        [w bringSubviewToFront:g_overlay];
+
+        if (!g_menuInstalled) esp_install_menu(w);
+
+        // 红块：每个窗口都钉一块，总有一块可见
+        if (![w viewWithTag:0xE5B10C]) {
+            UIView *blk = [[UIView alloc] initWithFrame:CGRectMake(16, 16, 64, 64)];
+            blk.backgroundColor = [UIColor colorWithRed:1 green:0.1 blue:0.1 alpha:0.95];
+            blk.layer.cornerRadius = 8;
+            blk.userInteractionEnabled = NO;
+            blk.tag = 0xE5B10C;
+            [w addSubview:blk];
+            [w bringSubviewToFront:blk];
+        }
+        hung++;
     }
 
-    CGRect r = host.bounds;
-    if (r.size.width < 2 || r.size.height < 2) r = UIScreen.mainScreen.bounds;
-
-    if (!g_overlay) {
-        g_overlay = [[EspOverlay alloc] initWithFrame:r];
-        g_overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    } else {
-        g_overlay.frame = r;
+    if (hung && !g_proofShown) {
+        g_proofShown = YES;
+        printf("[esp] 已挂载到 %d 个窗口（总窗口数 %lu）\n", hung, (unsigned long)wins.count);
+        esp_vibrate();
     }
-    [host addSubview:g_overlay];          // 挂在 window 本体，必然在游戏画面之上
-    [host bringSubviewToFront:g_overlay];
 
-    esp_install_menu(host);
-    printf("[esp] 视图已挂 window=%.0fx%.0f overlay=%.0fx%.0f\n",
-           host.bounds.size.width, host.bounds.size.height,
-           g_overlay.frame.size.width, g_overlay.frame.size.height);
-
-    // 布局稳定后再校正一次（旋转/尺寸变化都能跟上）
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ esp_fix_frames(); });
+    // 每 0.5 秒补挂一次，永不放弃（旋转、新窗口、被挤出都覆盖）
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ esp_attach_all(); });
 }
 
 // ───────────── 就绪门闸 ─────────────
@@ -786,12 +802,7 @@ static int unity_view_ready(void) {
 static int g_bootTries = 0;
 
 static void esp_boot_poll(void) {
-    g_bootTries++;
-    if (!unity_view_ready() && g_bootTries < 120) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
-                       dispatch_get_main_queue(), ^{ esp_boot_poll(); });
-        return;
-    }
+    g_bootTries++;   // 不再判断 Unity 视图，直接试；失败就重试
     if (il2cpp_api_init()) {
         Il2CppDomain *dom = fn_il2cpp_domain_get();
         if (dom) {
@@ -831,22 +842,14 @@ __attribute__((constructor)) static void esp_init(void) {
     setenv("ESP_ACTIVE", "1", 1);
     printf("[esp] 已注入 pid=%d build=%s\n", getpid(), ESP_BUILD);
 
-    // ① 自证三连：振动（最朴素，闭眼也能感知）→ 红块 → 弹窗
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        esp_vibrate();
-        esp_show_proof_block();
-    });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        esp_show_proof_alert();
-    });
+    // ① 立刻开始全窗口挂载（不等任何条件）
+    dispatch_async(dispatch_get_main_queue(), ^{ esp_attach_all(); });
 
-    // 视图与 il2cpp 解耦：1 秒后就开始找游戏窗口挂视图
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ esp_attach_view_retry(); });
-
-    // il2cpp 解析走独立门闸
+    // ② 1.5 秒后弹自证窗（红块已经能看见了）
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ esp_show_proof_alert(); });
+
+    // ③ il2cpp 解析
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ esp_boot_poll(); });
 }
