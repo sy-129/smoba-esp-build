@@ -23,6 +23,8 @@
 #include "il2cpp_api.h"
 
 extern void anti_detect_install(void);
+// Dobby inline hook（静态链入，无头文件依赖）
+extern int DobbyHook(void *target, void *replace, void **origin);
 
 // ───────────────────────── 参数 ─────────────────────────
 #define ESP_SAMPLE_HZ      10        // 内存采样频率
@@ -81,6 +83,35 @@ static volatile int g_espEnabled = 0;   // 透视总开关（手动开）
 static volatile int g_drawAll    = 1;   // 1 全画 / 0 只画敌方
 static volatile float g_alpha    = 0.85f;
 
+// ── 世界坐标采集表：WorldToScreenPoint 的入参就是所有被投屏单位的世界坐标 ──
+#define WG_MAX 320
+static Vec3     g_wg[WG_MAX];
+static uint64_t g_wgT[WG_MAX];
+static int      g_wgN = 0;
+
+static void wg_add(Vec3 p) {
+    if (p.x == 0 && p.y == 0 && p.z == 0) return;
+    if (fabsf(p.x) > 20000.f || fabsf(p.z) > 20000.f) return;   // 明显不是场景坐标
+    uint64_t t = now_ms();
+    for (int i = 0; i < g_wgN; i++) {
+        float dx = p.x - g_wg[i].x, dz = p.z - g_wg[i].z;
+        if (dx * dx + dz * dz < 0.09f) { g_wg[i] = p; g_wgT[i] = t; return; }
+    }
+    int slot = g_wgN;
+    if (g_wgN < WG_MAX) g_wgN++;
+    else {                              // 满了就顶掉最旧的
+        uint64_t oldest = g_wgT[0]; slot = 0;
+        for (int i = 1; i < WG_MAX; i++) if (g_wgT[i] < oldest) { oldest = g_wgT[i]; slot = i; }
+    }
+    g_wg[slot] = p; g_wgT[slot] = t;
+}
+
+static void wg_expire(void) {
+    uint64_t t = now_ms();
+    for (int i = 0; i < g_wgN; i++)
+        if (t - g_wgT[i] > 2500) { g_wg[i] = g_wg[--g_wgN]; g_wgT[i] = g_wgT[g_wgN]; }
+}
+
 static uint64_t now_ms(void) { return (uint64_t)(CACurrentMediaTime() * 1000.0); }
 
 // ───────────────────────── il2cpp 只读工具 ─────────────────────────
@@ -114,15 +145,43 @@ static int invoke_vec3(MethodInfo *mi, void *self, Vec3 *out) {
 
 static int world_to_screen(Vec3 w, CGPoint *out, CGSize screenPx) {
     if (!g_miW2S || !g_camObj) return 0;
+    Vec3 s;
+    if (g_orig_w2s) {                     // hook 之后用原始函数，避免自己记自己的账
+        s = g_orig_w2s(g_camObj, w);
+        out->x = s.x; out->y = screenPx.height - s.y;
+        return (s.z > 0.0f) ? 1 : -1;
+    }
     Il2CppObject *exc = NULL;
     void *args[1] = { &w };
     Il2CppObject *r = fn_il2cpp_runtime_invoke(g_miW2S, g_camObj, args, &exc);
-    Vec3 s;
     if (!unbox_vec3(r, &s)) return 0;
     if (!(s.x == s.x) || !(s.y == s.y) || !(s.z == s.z)) return 0;   // NaN / Inf
     out->x = s.x;                       // 已是像素坐标
     out->y = screenPx.height - s.y;     // Unity 左下 → UIKit 左上
     return (s.z > 0.0f) ? 1 : -1;       // -1 表示在相机背后
+}
+
+// ─── WorldToScreenPoint 拦截器 ───
+// 引擎对每个要画出来的单位都会调它一次，入参就是该单位的世界坐标。
+// 这是引擎核心路径，不受王者热更影响，也不需要知道任何 actor 类名/字段名。
+typedef Vec3 (*w2s_fn_t)(void *self, Vec3 world);
+static w2s_fn_t g_orig_w2s = NULL;
+
+static Vec3 hook_w2s(void *self, Vec3 world) {
+    wg_add(world);                       // 先记账，再把结果交回引擎
+    if (g_orig_w2s) return g_orig_w2s(self, world);
+    return world;
+}
+
+static MethodInfo *g_miCamGetTransform = NULL;
+static MethodInfo *g_miTfGetPosition   = NULL;
+static MethodInfo *g_miTfGetLocalScale = NULL;
+
+static int camera_position(Vec3 *out) {
+    if (!g_camObj || !g_miCamGetTransform || !g_miTfGetPosition) return 0;
+    Il2CppObject *tf = invoke0(g_miCamGetTransform, g_camObj);
+    if (!tf) return 0;
+    return invoke_vec3(g_miTfGetPosition, tf, out);
 }
 
 // ───────────────────────── 解析 ─────────────────────────
@@ -134,7 +193,15 @@ static void esp_resolve(void) {
         if (!g_miW2S)
             g_miW2S = fn_il2cpp_class_get_method_from_name(g_clsCamera, "WorldToScreenPoint_Injected", 1);
     }
-    printf("[esp] Camera=%p main=%p w2s=%p\n", g_clsCamera, g_miGetMain, g_miW2S);
+    Il2CppClass *compCls = il2cpp_find_class("UnityEngine", "Component");
+    Il2CppClass *tfCls   = il2cpp_find_class("UnityEngine", "Transform");
+    if (compCls) g_miCamGetTransform = fn_il2cpp_class_get_method_from_name(compCls, "get_transform", 0);
+    if (tfCls) {
+        g_miTfGetPosition   = fn_il2cpp_class_get_method_from_name(tfCls, "get_position", 0);
+        g_miTfGetLocalScale = fn_il2cpp_class_get_method_from_name(tfCls, "get_lossyScale", 0);
+    }
+    printf("[esp] Camera=%p main=%p w2s=%p camTf=%p tfPos=%p\n",
+           g_clsCamera, g_miGetMain, g_miW2S, g_miCamGetTransform, g_miTfGetPosition);
 
     // 找容器单例（静态字段）并解析列表 / 字段偏移
     for (int c = 0; kHolderClasses[c].cls && g_offList == (size_t)-1; c++) {
@@ -448,6 +515,37 @@ static void *sample_thread(void *arg) {
 
     int boxIdx = 0, arrowIdx = 0;
     CGPoint radarPts[ESP_MAX_TARGETS]; int radarN = 0;
+
+    // ① WorldToScreenPoint 记下的世界坐标点：不依赖游戏类名，只要被投屏就有
+    Vec3 camPos = {0, 0, 0};
+    int  haveCam = camera_position(&camPos);
+    Vec3 snap[WG_MAX];
+    int  snapN;
+    pthread_mutex_lock(&g_lock);
+    wg_expire();
+    snapN = g_wgN > WG_MAX ? WG_MAX : g_wgN;
+    memcpy(snap, g_wg, sizeof(Vec3) * snapN);
+    pthread_mutex_unlock(&g_lock);
+
+    for (int i = 0; i < snapN && boxIdx < g_maxBoxes; i++) {
+        CGPoint sp = CGPointZero;
+        int side = world_to_screen(snap[i], &sp, px);
+        sp.x /= scale; sp.y /= scale;
+        if (side != 1) continue;
+        if (sp.x < 0 || sp.y < 0 || sp.x > pt.width || sp.y > pt.height) continue;
+
+        float dist = haveCam
+            ? sqrtf(powf(snap[i].x - camPos.x, 2) + powf(snap[i].z - camPos.z, 2))
+            : 800.0f;
+        float bh = fmaxf(20.0f, 380.0f / fmaxf(dist, 1.0f));
+        float bw = bh * 0.5f;
+        CGRect r = CGRectMake(sp.x - bw / 2, sp.y - bh, bw, bh);
+        CAShapeLayer *l = _boxLayers[boxIdx];
+        l.path = [UIBezierPath bezierPathWithRect:r].CGPath;
+        l.strokeColor = [UIColor colorWithRed:1 green:0.85 blue:0.1 alpha:g_alpha].CGColor;
+        l.hidden = NO;
+        boxIdx++;
+    }
 
     pthread_mutex_lock(&g_lock);
     for (int i = 0; i < ESP_MAX_TARGETS; i++) {
@@ -770,7 +868,7 @@ static void esp_attach_window(void) {
 // 原因：smoba 在主线程 dlopen UnityFramework，若另一线程同时 dlsym，
 // dyld 的 ExportsTrie 还是半初始化状态 → 双线程同崩（实测 far=0x137）。
 
-#define ESP_BUILD "v6-menu"
+#define ESP_BUILD "v7-w2s"
 
 static int g_boot_stage = 0;   // 0 未开始 / 1 等待 Unity / 2 已解析
 
@@ -815,6 +913,14 @@ static void esp_boot_poll(void) {
             if (g_clsCamera && g_miW2S) {          // 类和方法都拿到才算真就绪
                 g_boot_stage = 2;
                 anti_detect_install();             // 反检测只在 Unity 就绪后装，避开 dyld 活跃期
+
+                // 挂 WorldToScreenPoint：坐标来源从此不依赖任何游戏类名
+                void *fnW2S = il2cpp_method_pointer(g_miW2S);
+                if (fnW2S) {
+                    int hr = DobbyHook(fnW2S, (void *)hook_w2s, (void **)&g_orig_w2s);
+                    printf("[esp] hook WorldToScreenPoint %s @ %p (orig=%p)\n",
+                           hr == 0 ? "成功" : "失败", fnW2S, g_orig_w2s);
+                }
                 fn_il2cpp_thread_attach(dom);      // 主线程 attach
                 esp_attach_window();
                 g_ready = 1;
