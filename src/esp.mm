@@ -35,9 +35,10 @@ extern void anti_detect_install(void);
 #define ESP_MAX_POINTS    420        // 世界坐标点上限
 #define ESP_MAX_BOXES     64
 #define ESP_MAX_ARROWS    48
-#define ESP_BUILD         "v20-silent"
+#define ESP_BUILD         "v21-noad"
 #define ESP_NO_UI         1          // 1 = 不建球/面板，屏幕上零界面、零遮挡、零吞触摸
-#define ESP_NO_PARSE      1          // 1 = 不解析 il2cpp、不装 anti_detect（隔离用静默版）
+#define ESP_NO_PARSE      0          // 0 = 正常解析
+#define ESP_NO_ANTIDETECT 1          // 1 = 不装 anti_detect（它给 access/sysctl 挂钩，正撞资源导出）
 
 // ───────────── 状态 ─────────────
 typedef struct { Vec3 pos, vel; uint64_t t; int valid, used; } Track;
@@ -1094,7 +1095,9 @@ static void esp_try_parse(void) {
     if (!g_clsTransform || !g_miGetPosition) { printf("[esp] Transform 未解析到，3 秒后重试\n"); esp_parse_retry(); return; }
     esp_pulse(4);                                  // 4 下：类与方法全部拿到
 
+#if !ESP_NO_ANTIDETECT
     anti_detect_install();
+#endif
     fn_il2cpp_thread_attach(dom);
     g_ready = 1;
 
