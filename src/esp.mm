@@ -205,6 +205,97 @@ static void target_upsert(void *self, Vec3 p, int camp, float hp, float maxHp, i
     pthread_mutex_unlock(&g_lock);
 }
 
+// ─── v5 枚举器：UnityEngine.Object.FindObjectsOfType ───
+// 不依赖王者私有字段名，也不需要改代码段。候选类逐个试，命中即锁定。
+static const struct { const char *ns, *cls; } kFindClasses[] = {
+    { "Assets.Scripts.GameLogic",   "ActorComponent"                },
+    { "Assets.Scripts.GameLogic",   "ActorSkinComponent"            },
+    { "Assets.Scripts.GameSystem",  "CActorDisplayPartController"   },
+    { "Assets.Scripts.GameSystem",  "CMultiActorDisplayPartController" },
+    { "Assets.Scripts.GameLogic",   "ActorScaleComponent"           },
+    { "Assets.Scripts.GameLogic",   "ActorIKComponent"              },
+    { "Assets.Scripts.GameSystem",  "CActorDisplayUIPartLogic"      },
+    { NULL, NULL }
+};
+
+static struct {
+    Il2CppClass *objCls, *compCls, *tfCls, *actorCls;
+    MethodInfo  *miFind, *miGetTransform, *miGetPosition;
+    int          ready, foundCount;
+} g_find;
+
+static int find_setup(void) {
+    if (g_find.objCls && g_find.miFind) return 1;
+    if (!fn_il2cpp_class_get_type || !fn_il2cpp_array_length) return 0;
+
+    g_find.objCls  = il2cpp_find_class("UnityEngine", "Object");
+    g_find.compCls = il2cpp_find_class("UnityEngine", "Component");
+    g_find.tfCls   = il2cpp_find_class("UnityEngine", "Transform");
+    if (!g_find.objCls || !g_find.compCls || !g_find.tfCls) return 0;
+
+    g_find.miFind = fn_il2cpp_class_get_method_from_name(g_find.objCls, "FindObjectsOfType", 1);
+    if (!g_find.miFind)
+        g_find.miFind = fn_il2cpp_class_get_method_from_name(g_find.objCls, "FindObjectsOfType", 2);
+    g_find.miGetTransform = fn_il2cpp_class_get_method_from_name(g_find.compCls, "get_transform", 0);
+    g_find.miGetPosition  = fn_il2cpp_class_get_method_from_name(g_find.tfCls,   "get_position",  0);
+
+    if (!g_find.miFind || !g_find.miGetTransform || !g_find.miGetPosition) return 0;
+    printf("[esp] FindObjectsOfType 就绪，开始试候选类\n");
+    return 1;
+}
+
+// 对某一个类做一次枚举，返回拿到几个
+static int find_enumerate_class(Il2CppClass *cls, int emit) {
+    Il2CppReflectionType *t = fn_il2cpp_class_get_type(cls);
+    if (!t) return 0;
+    void *args[1] = { t };
+    Il2CppObject *exc = NULL;
+    Il2CppObject *arr = fn_il2cpp_runtime_invoke(g_find.miFind, NULL, args, &exc);
+    if (!arr || exc) return 0;
+
+    int32_t n = fn_il2cpp_array_length((Il2CppArray *)arr);
+    if (n <= 0 || n > 600) return 0;
+    if (!emit) return n;
+
+    void **items = (void **)((uint8_t *)arr + 32);   // Il2CppArray 数据区偏移 0x20
+    uint64_t t0 = now_ms();
+    int emitted = 0;
+    for (int32_t i = 0; i < n; i++) {
+        void *o = items[i];
+        if (!o) continue;
+        Il2CppObject *tf = invoke0(g_find.miGetTransform, o);
+        if (!tf) continue;
+        Vec3 p;
+        if (!invoke_vec3(g_find.miGetPosition, tf, &p)) continue;
+        if (p.x == 0 && p.y == 0 && p.z == 0) continue;
+        target_upsert(o, p, 0, 0, 0, 0);              // 阵营未知先记 0
+        emitted++;
+    }
+    (void)t0;
+    return emitted;
+}
+
+// 返回本次采到的目标数；0 表示这条路走不通
+static int sample_via_find(void) {
+    if (!find_setup()) return 0;
+
+    if (g_find.actorCls)
+        return find_enumerate_class(g_find.actorCls, 1);
+
+    for (int i = 0; kFindClasses[i].cls; i++) {
+        Il2CppClass *cls = il2cpp_find_class(kFindClasses[i].ns, kFindClasses[i].cls);
+        if (!cls) continue;
+        int n = find_enumerate_class(cls, 0);
+        if (n > 0) {
+            g_find.actorCls = cls;
+            printf("[esp] 枚举命中 %s.%s → %d 个对象\n",
+                   kFindClasses[i].ns, kFindClasses[i].cls, n);
+            return find_enumerate_class(cls, 1);
+        }
+    }
+    return 0;
+}
+
 // 一次完整采样：容器 → List<T>._items / _size → 逐个 actor 读字段
 static void sample_once(void) {
     if (g_offList == (size_t)-1 || !g_holderObj) return;
@@ -259,7 +350,8 @@ static void *sample_thread(void *arg) {
         if (g_ready) {
             Il2CppObject *cam = invoke0(g_miGetMain, NULL);
             if (cam) g_camObj = cam;
-            sample_once();
+            if (sample_via_find() <= 0)
+                sample_once();           // 枚举走不通再回退私有列表字段
             sample_expire();
         }
         usleep(1000 * 1000 / ESP_SAMPLE_HZ);
@@ -345,7 +437,7 @@ static void *sample_thread(void *arg) {
     for (int i = 0; i < ESP_MAX_TARGETS; i++) {
         Target *a = &g_tg[i];
         if (!a->self || !a->tr.valid) continue;
-        if (a->camp != 2) continue;              // 只画敌方（全图敌对目标）
+        if (a->camp != 2 && a->camp != 0) continue;   // 敌方红；阵营未知也画（青）
 
         Vec3 wp = track_predict(a, t);
         CGPoint sp = CGPointZero;
@@ -362,7 +454,10 @@ static void *sample_thread(void *arg) {
 
             CAShapeLayer *l = _boxLayers[boxIdx];
             l.path = [UIBezierPath bezierPathWithRect:r].CGPath;
-            l.strokeColor = [UIColor colorWithRed:1 green:0.22 blue:0.18 alpha:ESP_ALPHA].CGColor;
+            UIColor *bc = (a->camp == 2)
+                ? [UIColor colorWithRed:1 green:0.22 blue:0.18 alpha:ESP_ALPHA]
+                : [UIColor colorWithRed:0.2 green:0.85 blue:1.0 alpha:ESP_ALPHA];
+            l.strokeColor = bc.CGColor;
             l.hidden = NO;
             boxIdx++;
 
@@ -451,7 +546,7 @@ static void esp_attach_window(void) {
 // 原因：smoba 在主线程 dlopen UnityFramework，若另一线程同时 dlsym，
 // dyld 的 ExportsTrie 还是半初始化状态 → 双线程同崩（实测 far=0x137）。
 
-#define ESP_BUILD "v4"
+#define ESP_BUILD "v5"
 
 static int g_boot_stage = 0;   // 0 未开始 / 1 等待 Unity / 2 已解析
 
